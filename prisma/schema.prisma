@@ -1,0 +1,1842 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Core enums — the unit taxonomy and the role model (spec §2.1)
+// ---------------------------------------------------------------------------
+
+enum UnitType {
+  ACADEMIC // schools, departments, branches/programs (students belong here)
+  ADMIN_OFFICE // Registrar, Examination (CoE), Accounts, Admissions
+  SUPPORT_SERVICE // Library, Hostel, Transport, Health Centre, Sports, IT
+  STATUTORY_COMMITTEE // Grievance, Anti-Ragging, ICC, SC/ST, IQAC, Placement
+}
+
+enum GlobalRole {
+  SUPER_ADMIN // platform admin: full configuration access
+  LEADERSHIP // Registrar / VC / Principal: cross-unit visibility + escalation target
+  STAFF // anyone who works in a unit; fine-grained role comes from Membership
+  STUDENT
+}
+
+enum UnitRole {
+  HEAD // HoD, Controller of Examinations, committee chair, etc.
+  DEPUTY
+  STAFF
+  MEMBER // e.g. a faculty who only sits on a committee
+}
+
+enum DependencyType {
+  PREREQUISITE // the coordination edge: dependent unit needs prerequisite unit to act first
+  REPORTS_TO // optional explicit accountability edge (beyond the parent tree)
+}
+
+enum Priority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum NoticeStatus {
+  DRAFT
+  SCHEDULED
+  ACTIVE
+  ARCHIVED
+  CANCELLED
+}
+
+enum ReadinessStatus {
+  NOT_READY
+  PREPARING
+  READY
+}
+
+enum DateKind {
+  DEADLINE
+  EVENT
+  PERIOD
+}
+
+// ---------------------------------------------------------------------------
+// Unit — the generalised coordinating entity (spec §2.2)
+// ---------------------------------------------------------------------------
+
+model Unit {
+  id          String   @id @default(cuid())
+  name        String
+  code        String   @unique // stable handle: "EXAM", "CSE", "LIB"
+  type        UnitType
+  parentId    String? // hierarchy: branch → school, squad → committee
+  parent      Unit?    @relation("UnitTree", fields: [parentId], references: [id])
+  children    Unit[]   @relation("UnitTree")
+  description String?
+  location    String?
+  phone       String?
+  email       String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  memberships     Membership[]
+  branchStudents  StudentProfile[]       @relation("BranchStudents")
+  dependsOn       UnitDependency[]       @relation("Dependent") // edges out
+  requiredBy      UnitDependency[]       @relation("Prerequisite") // edges in
+  noticeTargets   NoticeTarget[]
+  acknowledgments NoticeAcknowledgment[]
+  seenReceipts    NoticeSeen[]
+  voices          UnitVoice[]
+  cohortTargets   NoticeCohortTarget[]   @relation("CohortBranch")
+
+  // Ticketing (Part 2, spec §2.6)
+  ownedRequestTypes RequestType[] @relation("OwnedRequestTypes")
+  requests          Request[]     @relation("UnitRequests")
+  blockedRequests   Request[]     @relation("UnitBlockedRequests")
+
+  // Phase 6 — rule proposals (spec §3)
+  proposals            RuleProposal[]            @relation("UnitProposals")
+  proposalInvolvements ProposalUnitInvolvement[] @relation("UnitProposalInvolvements")
+
+  // Phase 8 — Google Classroom style course & assignment connectivity
+  classrooms           Classroom[]               @relation("UnitClassrooms")
+
+  // Phase 9 — Inter-department shared Airtable data tables & permissions
+  ownedDataTables      SharedDataTable[]         @relation("UnitOwnedDataTables")
+  sharedTableAccess    SharedDataTableAccess[]   @relation("UnitSharedTableAccess")
+
+  // Joint decisions — cross-unit decisions with follow-through
+  decisionsOriginated  Decision[]       @relation("UnitDecisionsOriginated")
+  decisionPositions    DecisionUnit[]   @relation("UnitDecisionPositions")
+  decisionActions      DecisionAction[] @relation("UnitDecisionActions")
+
+  // Shared resource desk
+  resourcesOwned       SharedResource[]  @relation("UnitResourcesOwned")
+  resourceBookings     ResourceBooking[] @relation("UnitResourceBookings")
+
+  // Department-to-department requests
+  unitRequestsSent     UnitRequest[] @relation("UnitRequestsSent")
+  unitRequestsReceived UnitRequest[] @relation("UnitRequestsReceived")
+}
+
+// ---------------------------------------------------------------------------
+// Membership — people in units (spec §2.3). Replaces flat User.departmentId.
+// ---------------------------------------------------------------------------
+
+model Membership {
+  id        String   @id @default(cuid())
+  userId    String
+  unitId    String
+  role      UnitRole @default(STAFF)
+  title     String? // free-text designation, e.g. "Controller of Examinations"
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  unit Unit @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, unitId])
+  @@index([unitId])
+}
+
+// ---------------------------------------------------------------------------
+// User (revised, spec §2.4)
+// ---------------------------------------------------------------------------
+
+model User {
+  id            String     @id @default(cuid())
+  name          String
+  email         String     @unique
+  password      String
+  role          GlobalRole @default(STUDENT)
+  phone         String? // Phase 7 §4c — SMS/WhatsApp reach (PII; never exported)
+  phoneVerified Boolean    @default(false) // set only via the OTP flow
+  // Set when an account is created with a temporary or default password; the
+  // user is held on the change-password page until they choose their own.
+  mustChangePassword Boolean @default(false)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  memberships     Membership[]
+  studentProfile  StudentProfile?
+  noticesCreated  Notice[]
+  acknowledgments NoticeAcknowledgment[]
+
+  // Ticketing (Part 2, spec §2.6)
+  requestsRaised   Request[] @relation("RequestsRaised")
+  requestsAssigned Request[] @relation("RequestsAssigned")
+
+  // Phase 6 — rule deliberation & student awareness (spec §3/§4)
+  proposalsRaised  RuleProposal[]         @relation("ProposalsRaised")
+  proposalsDecided RuleProposal[]         @relation("ProposalsDecided")
+  proposalSignals  ProposalSignal[]       @relation("ProposalSignals")
+  situationNotes   StudentSituationNote[] @relation("StudentSituationNotes")
+
+  // Phase 7 — ingested operational data + reach (spec §2/§3/§4)
+  fees                   FeeRecord[]             @relation("StudentFees")
+  attendance             AttendanceSummary[]     @relation("StudentAttendance")
+  pushSubscriptions      PushSubscription[]
+  notificationPreference NotificationPreference?
+  phoneVerification      PhoneVerification?
+
+  // Phase 8 — Google Classroom style course & assignment connectivity
+  classroomsCreated          Classroom[]           @relation("ClassroomsCreated")
+  classroomEnrollments       ClassroomEnrollment[] @relation("UserClassroomEnrollments")
+  classroomItemsAuthored     ClassroomItem[]       @relation("ClassroomItemsAuthored")
+  classroomSubmissions       ClassroomSubmission[] @relation("StudentClassroomSubmissions")
+  classroomGradedSubmissions ClassroomSubmission[] @relation("GradedClassroomSubmissions")
+
+  // Phase 9 — Inter-department shared Airtable data tables
+  dataTablesCreated          SharedDataTable[]     @relation("UserCreatedDataTables")
+
+  // Joint decisions
+  decisionsRaised            Decision[]            @relation("DecisionsRaised")
+  decisionsConcluded         Decision[]            @relation("DecisionsConcluded")
+
+  // Shared resource desk
+  resourceBookingsMade       ResourceBooking[]     @relation("ResourceBookingsMade")
+
+  // Department-to-department requests
+  unitRequestsRaised         UnitRequest[]         @relation("UnitRequestsRaised")
+}
+
+// ---------------------------------------------------------------------------
+// StudentProfile — the academic/student dimension (spec §2.5)
+// ---------------------------------------------------------------------------
+
+model StudentProfile {
+  id              String  @id @default(cuid())
+  userId          String  @unique
+  rollNo          String  @unique
+  branchUnitId    String // an ACADEMIC Unit
+  batchYear       Int // admission year, e.g. 2023
+  currentSemester Int // 1..10
+  section         String? // "A", "B"
+  groupNo         Int     @default(1) // Group 1..10 within the semester (e.g. Group 1 for Raghav)
+  isHosteller     Boolean @default(false)
+  homeState       String? // groundwork for realistic hardship context later
+  proctorName     String? @default("Prof. I. Sheikh")
+  proctorEmail    String? @default("cse.hod@campus.edu")
+  cgpa            Float   @default(8.2)
+  activeBacklogs  Int     @default(0)
+  hostelName      String? // e.g. "Aryabhatta Boys Hostel"
+  hostelRoom      String? // e.g. "B-204"
+  examHall        String? // e.g. "NB-101"
+  examSeat        String? // e.g. "Seat 14 (Row 2)"
+  examDate        String? // e.g. "26.10.2026"
+  examSitting     String? // e.g. "1st Sitting (10:00 AM - 12:00 Noon)"
+  admitCardIssued Boolean @default(false)
+
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch Unit @relation("BranchStudents", fields: [branchUnitId], references: [id])
+
+  @@index([branchUnitId])
+}
+
+// ---------------------------------------------------------------------------
+// UnitDependency — the coordination graph (spec §2.6)
+// A directed edge: `dependent` needs `prerequisite` to act first.
+// ---------------------------------------------------------------------------
+
+model UnitDependency {
+  id             String         @id @default(cuid())
+  dependentId    String // this unit needs…
+  prerequisiteId String // …this unit to act first
+  type           DependencyType @default(PREREQUISITE)
+  note           String? // "Exam can't allot halls until Admission sends the enrollment list"
+  createdAt      DateTime       @default(now())
+
+  dependent    Unit @relation("Dependent", fields: [dependentId], references: [id], onDelete: Cascade)
+  prerequisite Unit @relation("Prerequisite", fields: [prerequisiteId], references: [id], onDelete: Cascade)
+
+  comments NoticeComment[]
+
+  @@unique([dependentId, prerequisiteId, type])
+  @@index([dependentId])
+  @@index([prerequisiteId])
+}
+
+// ---------------------------------------------------------------------------
+// Notice engine — behaviour unchanged; foreign keys re-pointed to Unit (spec §4)
+// ---------------------------------------------------------------------------
+
+model Notice {
+  id           String       @id @default(cuid())
+  title        String
+  content      String
+  priority     Priority     @default(NORMAL)
+  deadline     DateTime?
+  isPublic     Boolean      @default(false)
+  status       NoticeStatus @default(ACTIVE)
+  publishAt    DateTime?
+  audienceTags String[]     @default([]) // optional extra labels; structured audience = cohortTargets
+  createdById  String
+  createdBy    User         @relation(fields: [createdById], references: [id])
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  targets           NoticeTarget[]
+  cohortTargets     NoticeCohortTarget[]
+  acknowledgments   NoticeAcknowledgment[]
+  attachments       Attachment[]
+  dateEntries       NoticeDateEntry[]
+  complianceReports ComplianceReport[]
+  activity          NoticeActivity[]
+  outcome           NoticeOutcome? // Phase 4 §2.3 — the decision→outcome log
+  revisions         NoticeRevision[]
+  comments          NoticeComment[]
+  seenReceipts      NoticeSeen[]
+  promulgatedRules  KnowledgeChunk[]       @relation("RulePromulgation") // Phase 5 §4.1
+}
+
+model NoticeTarget {
+  noticeId String
+  unitId   String
+  notice   Notice @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+  unit     Unit   @relation(fields: [unitId], references: [id])
+
+  @@id([noticeId, unitId])
+}
+
+// Academic audience targeting (spec §4). `null` on any field means "all".
+model NoticeCohortTarget {
+  id           String  @id @default(cuid())
+  noticeId     String
+  branchUnitId String? // null = all branches
+  semester     Int? // null = all semesters
+  section      String? // null = all sections
+  batchYear    Int?
+
+  notice Notice @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+  branch Unit?  @relation("CohortBranch", fields: [branchUnitId], references: [id], onDelete: Cascade)
+
+  @@index([noticeId])
+}
+
+model NoticeAcknowledgment {
+  id               String          @id @default(cuid())
+  noticeId         String
+  unitId           String
+  acknowledgedById String
+  readinessStatus  ReadinessStatus @default(NOT_READY)
+  readinessNote    String?
+  updatedAt        DateTime        @updatedAt
+
+  notice         Notice @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+  unit           Unit   @relation(fields: [unitId], references: [id])
+  acknowledgedBy User   @relation(fields: [acknowledgedById], references: [id])
+
+  @@unique([noticeId, unitId])
+}
+
+model Attachment {
+  id        String   @id @default(cuid())
+  noticeId  String
+  filename  String
+  mimeType  String
+  size      Int
+  data      Bytes
+  createdAt DateTime @default(now())
+
+  notice Notice @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+
+  @@index([noticeId])
+}
+
+model NoticeDateEntry {
+  id        String    @id @default(cuid())
+  noticeId  String
+  label     String
+  startDate DateTime
+  endDate   DateTime?
+  kind      DateKind  @default(EVENT)
+  source    String    @default("content")
+  createdAt DateTime  @default(now())
+
+  notice Notice @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+
+  @@index([noticeId])
+}
+
+// Renamed from DepartmentVoice (spec §4).
+model UnitVoice {
+  id         String   @id @default(cuid())
+  unitId     String
+  authorName String?
+  message    String
+  createdAt  DateTime @default(now())
+
+  unit Unit @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@index([unitId])
+}
+
+model NoticeTemplate {
+  id           String   @id @default(cuid())
+  name         String
+  title        String
+  content      String
+  priority     Priority @default(NORMAL)
+  isPublic     Boolean  @default(false)
+  unitIds      String[]
+  audienceTags String[]
+  createdById  String
+  createdAt    DateTime @default(now())
+}
+
+model NoticeActivity {
+  id        String   @id @default(cuid())
+  noticeId  String
+  type      String
+  message   String
+  actorName String?
+  createdAt DateTime @default(now())
+
+  notice Notice @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+
+  @@index([noticeId])
+}
+
+model NoticeRevision {
+  id        String   @id @default(cuid())
+  noticeId  String
+  note      String
+  createdAt DateTime @default(now())
+
+  notice Notice @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+
+  @@index([noticeId])
+}
+
+model NoticeSeen {
+  id       String   @id @default(cuid())
+  noticeId String
+  unitId   String
+  userName String?
+  seenAt   DateTime @updatedAt
+
+  notice Notice @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+  unit   Unit   @relation(fields: [unitId], references: [id])
+
+  @@unique([noticeId, unitId])
+  @@index([noticeId])
+}
+
+model NoticeComment {
+  id           String     @id @default(cuid())
+  noticeId     String
+  authorId     String
+  authorName   String
+  authorRole   GlobalRole
+  unitId       String?
+  unitName     String?
+  dependencyId String? // links a blocker to a standing coordination edge
+  body         String
+  isBlocker    Boolean    @default(false)
+  createdAt    DateTime   @default(now())
+
+  notice     Notice          @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+  dependency UnitDependency? @relation(fields: [dependencyId], references: [id], onDelete: SetNull)
+
+  @@index([noticeId])
+}
+
+model ComplianceReport {
+  id          String    @id @default(cuid())
+  noticeId    String
+  reason      String
+  canComplyBy DateTime?
+  note        String?
+  authorName  String?
+  createdAt   DateTime  @default(now())
+  adminStatus String    @default("OPEN")
+
+  // Deep-research verifier output
+  verifierStatus         String    @default("PENDING")
+  verifierConfidence     Int?
+  verifierReasoning      String?
+  verifierRecommendation String?
+  verifierEvidence       String?
+  verifiedAt             DateTime?
+
+  notice Notice @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+
+  @@index([noticeId])
+}
+
+// ===========================================================================
+// Part 2 — Request & Grievance Ticketing (foundation layer, spec §2).
+// Purely additive: a request is owned by a Unit, routed using UnitDependency,
+// raised by a student, escalated with the Part-1 parent-chain machinery.
+// ===========================================================================
+
+enum RequestStatus {
+  SUBMITTED // student raised it; not yet picked up
+  IN_PROGRESS // a unit member is working on it
+  ON_HOLD // blocked: waiting on the student or another unit
+  RESOLVED // unit says done; awaiting student confirmation / auto-close
+  CLOSED // terminal: confirmed done
+  REJECTED // terminal: declined, with a reason
+}
+
+enum RequestEventType {
+  CREATED
+  STATUS_CHANGE
+  ASSIGNED
+  REROUTED
+  COMMENT
+  ATTACHMENT
+  ESCALATED
+  SLA_BREACH
+  BLOCKED // waiting on a prerequisite unit (from the dependency graph)
+  UNBLOCKED
+}
+
+enum EventVisibility {
+  PUBLIC // the student sees it on their tracker
+  INTERNAL // staff-only note
+}
+
+// The configurable catalog (spec §2.2): request types, owners and SLAs are
+// data — a college adds "Migration Certificate, EXAM, 5-day SLA" with no code.
+model RequestType {
+  id                 String   @id @default(cuid())
+  code               String   @unique // "BONAFIDE", "FEE_REFUND", "TRANSCRIPT"
+  name               String // "Bonafide Certificate"
+  category           String // "Documents", "Finance", "Hostel", "Grievance"
+  ownerUnitId        String // default owning Unit
+  slaHours           Int // SLA budget in hours, e.g. 48
+  description        String?
+  requiresAttachment Boolean  @default(false)
+  isConfidential     Boolean  @default(false) // true for ICC / ragging
+  isOfficialRecord   Boolean  @default(false) // certificates/transcripts: resolve needs record.release (Part 3 §5)
+  isActive           Boolean  @default(true)
+  createdAt          DateTime @default(now())
+
+  ownerUnit Unit      @relation("OwnedRequestTypes", fields: [ownerUnitId], references: [id])
+  requests  Request[]
+
+  @@index([ownerUnitId])
+}
+
+// The ticket (spec §2.3).
+model Request {
+  id              String        @id @default(cuid())
+  ticketNo        String        @unique // human-readable, e.g. "REQ-2026-000042"
+  typeId          String
+  requesterId     String // the student (User)
+  ownerUnitId     String // current owning unit (starts = type.ownerUnitId, reroutable)
+  assigneeId      String? // a member of the owning unit, optional
+  blockedByUnitId String? // set when ON_HOLD on a prerequisite unit
+  status          RequestStatus @default(SUBMITTED)
+  priority        Priority      @default(NORMAL)
+  title           String
+  body            String
+  isConfidential  Boolean       @default(false) // copied from type at creation
+  slaDueAt        DateTime // computed: createdAt + type.slaHours
+  isEscalated     Boolean       @default(false)
+  escalatedAt     DateTime?
+  processedById   String? // first processor — drives the optional finance SoD rule (Part 3 §5)
+  heldMs          Int           @default(0) // accumulated student-wait time (SLA fairness)
+  heldSince       DateTime? // set while ON_HOLD waiting on the student
+  resolvedAt      DateTime? // drives the auto-close window
+  openedAt        DateTime      @default(now())
+  closedAt        DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  type        RequestType         @relation(fields: [typeId], references: [id])
+  requester   User                @relation("RequestsRaised", fields: [requesterId], references: [id])
+  ownerUnit   Unit                @relation("UnitRequests", fields: [ownerUnitId], references: [id])
+  assignee    User?               @relation("RequestsAssigned", fields: [assigneeId], references: [id])
+  blockedBy   Unit?               @relation("UnitBlockedRequests", fields: [blockedByUnitId], references: [id])
+  events      RequestEvent[]
+  attachments RequestAttachment[]
+
+  @@index([ownerUnitId])
+  @@index([requesterId])
+  @@index([status])
+}
+
+// The append-only timeline — audit trail, conversation and status history in
+// one table (spec §2.4). The student's tracker = the PUBLIC events in order.
+model RequestEvent {
+  id         String           @id @default(cuid())
+  requestId  String
+  type       RequestEventType
+  message    String
+  actorName  String?
+  actorRole  GlobalRole?
+  visibility EventVisibility  @default(PUBLIC)
+  createdAt  DateTime         @default(now())
+
+  request Request @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  @@index([requestId])
+}
+
+// Mirrors Attachment (spec §2.5); object-storage migration covers both later.
+model RequestAttachment {
+  id                String   @id @default(cuid())
+  requestId         String
+  filename          String
+  mimeType          String
+  size              Int
+  data              Bytes
+  uploadedByStudent Boolean  @default(true)
+  createdAt         DateTime @default(now())
+
+  request Request @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  @@index([requestId])
+}
+
+// Tiny counter for deterministic, human-quotable ticket numbers (spec §6):
+// REQ-{year}-{6-digit sequence}.
+model Counter {
+  key   String @id // e.g. "REQ-2026"
+  value Int    @default(0)
+}
+
+// ===========================================================================
+// Phase 4 — The Guardian: institutional memory (spec §2). Four stores; two
+// fill themselves (HardshipFact, NoticeOutcome), two are loaded (KnowledgeChunk,
+// AcademicCalendarEntry). Embeddings are pgvector columns written/searched via
+// raw SQL; everything degrades gracefully when the embedder is offline.
+// ===========================================================================
+
+// The rulebook / precedent index (RAG, needs loading) — spec §2.1.
+model KnowledgeChunk {
+  id            String                      @id @default(cuid())
+  source        String // "RULEBOOK" | "STATUTORY" | "POLICY" | "DECISION"
+  title         String
+  content       String // the chunk text (≤ ~800 tokens)
+  sourceRef     String // "Rule 4.2", a Notice id, a circular no.
+  ownerUnitId   String? // which unit owns/authored it
+  effectiveFrom DateTime?
+  effectiveTo   DateTime? // null = still in force; non-null = retired
+  isActive      Boolean                     @default(true)
+  isHardRule    Boolean                     @default(false) // gets a deterministic backstop (§4)
+  embedding     Unsupported("vector(384)")? // pgvector; dim = embed model
+  createdAt     DateTime                    @default(now())
+  updatedAt     DateTime                    @updatedAt
+
+  // Phase 5 §4.1 — the rule lifecycle: a rule that binds students cannot take
+  // effect until it has been announced to them (promulgation) with lead time.
+  lifecycle            String              @default("DRAFT") // "DRAFT" | "ANNOUNCED" | "EFFECTIVE" | "SUPERSEDED"
+  bindsStudents        Boolean             @default(false) // does this impose a student obligation?
+  requiredLeadDays     Int? // vacatio legis window, scaled to burden
+  announcementNoticeId String?
+  announcedAt          DateTime?
+  announcement         Notice?             @relation("RulePromulgation", fields: [announcementNoticeId], references: [id])
+  cohortBindings       RuleCohortBinding[]
+
+  // Phase 6 §3 — provenance: the proposal this rule was adopted from (if any).
+  adoptedFromProposal RuleProposal? @relation("ProposalAdoptedRule")
+
+  @@index([lifecycle])
+}
+
+// Phase 5 §4.1 — who a rule binds (mirrors NoticeCohortTarget). null = all.
+model RuleCohortBinding {
+  id           String  @id @default(cuid())
+  chunkId      String
+  branchUnitId String? // null = all branches
+  semester     Int? // null = all semesters
+  section      String? // null = all sections
+
+  chunk KnowledgeChunk @relation(fields: [chunkId], references: [id], onDelete: Cascade)
+
+  @@index([chunkId])
+}
+
+// The verified-hardship ledger (fills itself, curated) — spec §2.2.
+// Distilled from *verified* ComplianceReports / RequestEvents. Never raw text.
+model HardshipFact {
+  id            String                      @id @default(cuid())
+  sourceType    String // "COMPLIANCE_REPORT" | "REQUEST_EVENT"
+  sourceIds     String[] // the evidence rows this was distilled from
+  branchUnitId  String? // cohort scope (null = institution-wide)
+  semester      Int?
+  section       String?
+  category      String // "Travel", "Finance", "Exam load", "Hostel"…
+  condition     String // distilled, e.g. "NE hostellers can't get tickets <30d in monsoon"
+  severity      String                      @default("MEDIUM") // "LOW" | "MEDIUM" | "HIGH"
+  isRecurring   Boolean                     @default(false)
+  occurrences   Int                         @default(1)
+  firstSeenAt   DateTime
+  lastSeenAt    DateTime
+  evidenceLinks String[] // verifier source URLs / report ids
+  status        String                      @default("ACTIVE") // "ACTIVE" | "RESOLVED" | "SUPERSEDED" | "DORMANT"
+  embedding     Unsupported("vector(384)")?
+  createdAt     DateTime                    @default(now())
+
+  // Phase 5 §3.2 — the hardship lifecycle: make "current" mean current.
+  resolvedAt  DateTime? // set when the underlying issue is resolved
+  seasonStart Int? // month 1–12, optional seasonal window
+  seasonEnd   Int?
+  decayDays   Int       @default(120) // one-off facts go DORMANT after this unless recurring
+
+  @@index([branchUnitId])
+}
+
+// The decision→outcome log (fills itself, the feedback loop) — spec §2.3.
+model NoticeOutcome {
+  id                    String                      @id @default(cuid())
+  noticeId              String                      @unique
+  complianceReportCount Int                         @default(0)
+  verifiedHardshipCount Int                         @default(0)
+  extensionsGranted     Int                         @default(0)
+  readinessAtDeadline   Float? // % of targeted units READY at deadline
+  summary               String // 1–2 sentence digest of what happened
+  embedding             Unsupported("vector(384)")?
+  computedAt            DateTime                    @default(now())
+
+  notice Notice @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+}
+
+// Timetable / exam / fee windows (needs loading) — spec §2.4.
+model AcademicCalendarEntry {
+  id           String   @id @default(cuid())
+  branchUnitId String? // null = all branches
+  semester     Int?
+  kind         String // "EXAM" | "HOLIDAY" | "CLASS" | "FEE_WINDOW" | "EVENT"
+  title        String
+  startDate    DateTime
+  endDate      DateTime
+  createdAt    DateTime @default(now())
+
+  @@index([branchUnitId])
+}
+
+// ===========================================================================
+// Phase 6 — Rule deliberation & student rule-awareness (spec §3/§4).
+// Part A gives a hallway rule a legitimate, recorded birth (propose →
+// deliberate → accountable adoption, which mints a KnowledgeChunk in DRAFT and
+// hands off to the Phase-5 lifecycle). Part B surfaces bound rules to students.
+// ===========================================================================
+
+// A deliberation artifact (spec §3.1). On adoption it mints the canonical rule.
+model RuleProposal {
+  id                String    @id @default(cuid())
+  title             String
+  summary           String
+  proposedContent   String // the draft rule text
+  proposerId        String
+  originUnitId      String?
+  bindsStudents     Boolean   @default(false)
+  status            String    @default("PROPOSED") // PROPOSED | UNDER_DELIBERATION | ADOPTED | REJECTED | WITHDRAWN
+  adoptedRuleId     String?   @unique // the KnowledgeChunk minted on adoption
+  decidedById       String?
+  decidedAt         DateTime?
+  decisionRationale String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  proposer     User                      @relation("ProposalsRaised", fields: [proposerId], references: [id])
+  originUnit   Unit?                     @relation("UnitProposals", fields: [originUnitId], references: [id])
+  decidedBy    User?                     @relation("ProposalsDecided", fields: [decidedById], references: [id])
+  adoptedRule  KnowledgeChunk?           @relation("ProposalAdoptedRule", fields: [adoptedRuleId], references: [id])
+  involvements ProposalUnitInvolvement[]
+  signals      ProposalSignal[]
+  comments     ProposalComment[]
+  cohortScope  ProposalCohortScope[]
+
+  @@index([status])
+  @@index([proposerId])
+}
+
+// Units that must weigh in (the cross-unit handshake) — spec §3.1.
+model ProposalUnitInvolvement {
+  id             String    @id @default(cuid())
+  proposalId     String
+  unitId         String
+  acknowledgedAt DateTime?
+
+  proposal RuleProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  unit     Unit         @relation("UnitProposalInvolvements", fields: [unitId], references: [id])
+
+  @@unique([proposalId, unitId])
+}
+
+// Advisory stance — never binding (spec §2.1, §3.1).
+model ProposalSignal {
+  id         String   @id @default(cuid())
+  proposalId String
+  userId     String
+  unitId     String?
+  stance     String // "SUPPORT" | "OBJECT" | "ABSTAIN"
+  rationale  String?
+  createdAt  DateTime @default(now())
+
+  proposal RuleProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  user     User         @relation("ProposalSignals", fields: [userId], references: [id])
+
+  @@unique([proposalId, userId])
+}
+
+model ProposalComment {
+  id         String   @id @default(cuid())
+  proposalId String
+  authorId   String
+  authorName String
+  body       String
+  createdAt  DateTime @default(now())
+
+  proposal RuleProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+
+  @@index([proposalId])
+}
+
+// Who the rule would bind; copied to RuleCohortBinding on adoption — spec §3.1.
+model ProposalCohortScope {
+  id           String  @id @default(cuid())
+  proposalId   String
+  branchUnitId String?
+  semester     Int?
+  section      String?
+
+  proposal RuleProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+
+  @@index([proposalId])
+}
+
+// The dual-purpose situation paragraph (consent-gated) — spec §4.3.
+model StudentSituationNote {
+  id               String   @id @default(cuid())
+  studentId        String
+  body             String
+  sharedAsHardship Boolean  @default(false) // explicit consent
+  hardshipFactId   String? // provenance if it fed memory
+  createdAt        DateTime @default(now())
+
+  student User @relation("StudentSituationNotes", fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([studentId])
+}
+
+// ===========================================================================
+// Phase 7 — The interoperable accountability layer.
+// 7a integration: ingest operational data (read-only, provenance-tagged) from
+// an incumbent ERP/SIS so the guardian/Representative stop being blind.
+// 7b PWA push; 7c multi-channel reach + preferences. (7d export is computed.)
+// ===========================================================================
+
+// A configured data source (spec §2.1). The secret is stored out of band; only
+// a reference / per-source webhookSecret lives here.
+model IntegrationSource {
+  id            String    @id @default(cuid())
+  name          String
+  kind          String // "CSV" | "REST_PULL" | "WEBHOOK_PUSH" | "GOOGLE_SHEET" | "GENERIC_ERP"
+  config        Json // endpoint, field mappings, auth ref
+  isActive      Boolean   @default(true)
+  lastSyncedAt  DateTime?
+  status        String    @default("IDLE") // "IDLE" | "SYNCING" | "ERROR"
+  webhookSecret String? // for WEBHOOK_PUSH sources
+  createdAt     DateTime  @default(now())
+
+  syncRuns SyncRun[]
+  refs     ExternalRef[]
+}
+
+model SyncRun {
+  id              String    @id @default(cuid())
+  sourceId        String
+  entityType      String // "STUDENT" | "FEE" | "ATTENDANCE" | "CALENDAR" | "UNIT" | "STAFF"
+  startedAt       DateTime  @default(now())
+  finishedAt      DateTime?
+  status          String    @default("RUNNING") // "RUNNING" | "OK" | "PARTIAL" | "ERROR"
+  recordsIngested Int       @default(0)
+  errors          Json?
+
+  source IntegrationSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@index([sourceId])
+}
+
+// Maps an external id ↔ an internal record (idempotency + provenance) — §2.1.
+model ExternalRef {
+  id           String   @id @default(cuid())
+  sourceId     String
+  entityType   String
+  externalId   String
+  internalId   String
+  raw          Json? // last raw snapshot
+  lastSyncedAt DateTime @default(now())
+
+  source IntegrationSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceId, entityType, externalId])
+  @@index([internalId])
+}
+
+// Ingested operational data; read-only in CampusSync (§2.1).
+model FeeRecord {
+  id         String    @id @default(cuid())
+  studentId  String
+  term       String
+  amountDue  Float
+  amountPaid Float     @default(0)
+  dueDate    DateTime?
+  status     String // "PAID" | "PARTIAL" | "DUE" | "OVERDUE"
+  sourceId   String? // provenance
+  syncedAt   DateTime  @default(now())
+
+  student User @relation("StudentFees", fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([studentId])
+}
+
+// Lightweight, term-level; feeds cohort-state + the student's own view (§2.1).
+model AttendanceSummary {
+  id         String   @id @default(cuid())
+  studentId  String
+  term       String
+  percentage Float
+  sourceId   String?
+  syncedAt   DateTime @default(now())
+
+  student User @relation("StudentAttendance", fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, term])
+}
+
+// 7b — Web Push subscription (spec §3).
+model PushSubscription {
+  id        String   @id @default(cuid())
+  userId    String
+  endpoint  String   @unique
+  keys      Json
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// 7c — per-user channel preferences + quiet hours (spec §4).
+model NotificationPreference {
+  id         String   @id @default(cuid())
+  userId     String   @unique
+  channels   String[] // opted-in channels
+  quietStart Int? // hour 0–23
+  quietEnd   Int?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// 7c — a pending phone-OTP challenge (the code is stored hashed). One per user;
+// replaced on each new send and deleted once the phone is verified.
+model PhoneVerification {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  phone     String
+  codeHash  String
+  expiresAt DateTime
+  attempts  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ===========================================================================
+// Phase 8 — CampusSync Classroom (Google Classroom Style Connectivity)
+// Professors create courses, share study materials/lecture files, post stream
+// announcements, assign coursework/quizzes with deadlines & points, auto-enroll
+// cohorts by Branch/Semester/Section or 7-char join code, and grade student
+// file/link/text submissions with instant notifications.
+// ===========================================================================
+
+enum ClassroomRole {
+  TEACHER
+  CO_TEACHER
+  STUDENT
+}
+
+enum ClassroomItemType {
+  ANNOUNCEMENT
+  ASSIGNMENT
+  QUIZ_ASSIGNMENT
+  MATERIAL
+  QUESTION
+}
+
+enum SubmissionStatus {
+  ASSIGNED
+  TURNED_IN
+  GRADED
+  RETURNED
+}
+
+model Classroom {
+  id                   String   @id @default(cuid())
+  name                 String   // e.g. "Design & Analysis of Algorithms"
+  subjectCode          String?  // e.g. "CS30101"
+  section              String?  // e.g. "Section A"
+  room                 String?  // e.g. "NB-204"
+  semester             Int?     // e.g. 5
+  description          String?
+  joinCode             String   @unique // 7-character class code like Google Classroom
+  bannerTheme          String   @default("indigo") // "indigo" | "emerald" | "amber" | "rose" | "cyan" | "violet"
+  unitId               String?  // academic department / branch Unit
+  createdById          String
+  allowStudentPosts    Boolean  @default(true)
+  allowStudentComments Boolean  @default(true)
+  isArchived           Boolean  @default(false)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  unit        Unit?                 @relation("UnitClassrooms", fields: [unitId], references: [id], onDelete: SetNull)
+  createdBy   User                  @relation("ClassroomsCreated", fields: [createdById], references: [id])
+  topics      ClassroomTopic[]
+  enrollments ClassroomEnrollment[]
+  items       ClassroomItem[]
+
+  @@index([unitId])
+  @@index([createdById])
+  @@index([semester])
+}
+
+model ClassroomTopic {
+  id          String   @id @default(cuid())
+  classroomId String
+  name        String   // e.g. "Module 1: Asymptotic Complexity", "Lab Sheets", "PYQs"
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  classroom Classroom       @relation(fields: [classroomId], references: [id], onDelete: Cascade)
+  items     ClassroomItem[]
+
+  @@unique([classroomId, name])
+  @@index([classroomId])
+}
+
+model ClassroomEnrollment {
+  id          String        @id @default(cuid())
+  classroomId String
+  userId      String
+  role        ClassroomRole @default(STUDENT)
+  joinedAt    DateTime      @default(now())
+
+  classroom Classroom @relation(fields: [classroomId], references: [id], onDelete: Cascade)
+  user      User      @relation("UserClassroomEnrollments", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([classroomId, userId])
+  @@index([userId])
+  @@index([classroomId])
+}
+
+model ClassroomItem {
+  id              String            @id @default(cuid())
+  classroomId     String
+  topicId         String?
+  authorId        String
+  type            ClassroomItemType @default(ANNOUNCEMENT)
+  title           String
+  description     String
+  points          Int?              // e.g. 100, 20; null for ungraded/materials/announcements
+  dueDate         DateTime?
+  allowLateTurnIn Boolean           @default(true)
+  isPinned        Boolean           @default(false)
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  classroom   Classroom             @relation(fields: [classroomId], references: [id], onDelete: Cascade)
+  topic       ClassroomTopic?       @relation(fields: [topicId], references: [id], onDelete: SetNull)
+  author      User                  @relation("ClassroomItemsAuthored", fields: [authorId], references: [id])
+  attachments ClassroomAttachment[]
+  submissions ClassroomSubmission[]
+  comments    ClassroomComment[]
+
+  @@index([classroomId])
+  @@index([topicId])
+  @@index([type])
+}
+
+model ClassroomAttachment {
+  id        String   @id @default(cuid())
+  itemId    String
+  filename  String
+  mimeType  String
+  size      Int      @default(0)
+  url       String?  // optional external link (Google Drive, YouTube, Reference URL)
+  data      Bytes?   // binary file uploaded directly to CampusSync Classroom
+  createdAt DateTime @default(now())
+
+  item ClassroomItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([itemId])
+}
+
+model ClassroomSubmission {
+  id           String           @id @default(cuid())
+  itemId       String
+  studentId    String
+  status       SubmissionStatus @default(ASSIGNED)
+  textResponse String?          // student's written answer, code snippet, or drive link
+  isLate       Boolean          @default(false)
+  turnedInAt   DateTime?
+  grade        Float?
+  feedback     String?
+  gradedById   String?
+  gradedAt     DateTime?
+  updatedAt    DateTime         @updatedAt
+
+  item     ClassroomItem             @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  student  User                      @relation("StudentClassroomSubmissions", fields: [studentId], references: [id], onDelete: Cascade)
+  gradedBy User?                     @relation("GradedClassroomSubmissions", fields: [gradedById], references: [id], onDelete: SetNull)
+  files    ClassroomSubmissionFile[]
+
+  @@unique([itemId, studentId])
+  @@index([itemId])
+  @@index([studentId])
+}
+
+model ClassroomSubmissionFile {
+  id           String   @id @default(cuid())
+  submissionId String
+  filename     String
+  mimeType     String
+  size         Int      @default(0)
+  url          String?
+  data         Bytes?
+  createdAt    DateTime @default(now())
+
+  submission ClassroomSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+
+  @@index([submissionId])
+}
+
+model ClassroomComment {
+  id           String     @id @default(cuid())
+  itemId       String
+  submissionId String?    // null = public class comment; non-null = private submission comment
+  authorId     String
+  authorName   String
+  authorRole   GlobalRole
+  body         String
+  createdAt    DateTime   @default(now())
+
+  item ClassroomItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([itemId])
+  @@index([submissionId])
+}
+
+
+// ===========================================================================
+// Phase 9 — Inter-Department Shared Data Tables (Airtable Collaboration)
+// Departments publish custom tables, grant per-department VIEW (read-only) or
+// EDIT (collaborative) access, and see live edits across departments.
+// ===========================================================================
+
+enum TableAccessLevel {
+  VIEW
+  EDIT
+}
+
+model SharedDataTable {
+  id                 String   @id @default(cuid())
+  title              String
+  subtitle           String?
+  ownerUnitId        String?
+  createdById        String
+  lastEditedById     String?
+  lastEditedByName   String?
+  lastEditedUnitCode String?
+  columns            Json     // DynamicAirtableColumn[]
+  rows               Json     // AirtableRow[]
+  groupByColId       String   @default("")
+  subGroupByColId    String   @default("")
+  sortColId          String   @default("")
+  sortDir            String   @default("asc")
+  version            Int      @default(1)
+  isInstitutionWide  Boolean  @default(false) // true = all departments can at least VIEW
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  ownerUnit Unit?                   @relation("UnitOwnedDataTables", fields: [ownerUnitId], references: [id], onDelete: SetNull)
+  createdBy User                    @relation("UserCreatedDataTables", fields: [createdById], references: [id])
+  shares    SharedDataTableAccess[]
+  editLogs  SharedDataTableLog[]
+
+  @@index([ownerUnitId])
+  @@index([createdById])
+  @@index([updatedAt])
+}
+
+model SharedDataTableAccess {
+  id          String           @id @default(cuid())
+  tableId     String
+  unitId      String
+  accessLevel TableAccessLevel @default(VIEW)
+  grantedAt   DateTime         @default(now())
+
+  table SharedDataTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  unit  Unit            @relation("UnitSharedTableAccess", fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@unique([tableId, unitId])
+  @@index([unitId])
+  @@index([tableId])
+}
+
+model SharedDataTableLog {
+  id        String   @id @default(cuid())
+  tableId   String
+  actorId   String
+  actorName String
+  unitCode  String?
+  summary   String
+  version   Int
+  createdAt DateTime @default(now())
+
+  table SharedDataTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+
+  @@index([tableId])
+}
+
+
+// ===========================================================================
+// Phase 10 — Unified University Operations (No-Dues & Admit Card Pipeline,
+// Proctor & Hostel Gate-Pass Workflow, Campus Room Conflict Registry,
+// Placement Drive Eligibility & Official Certificate Desk)
+// ===========================================================================
+
+model NoDuesClearance {
+  id              String   @id @default(cuid())
+  studentId       String
+  rollNo          String
+  studentName     String
+  branchCode      String
+  semester        Int
+  section         String   @default("A")
+  groupNo         Int      @default(1)
+  term            String   @default("Odd 2026-27")
+  accountsStatus  String   @default("CLEARED") // "CLEARED" | "PENDING" | "HOLD"
+  accountsNote    String?
+  libraryStatus   String   @default("CLEARED")
+  libraryNote     String?
+  hostelStatus    String   @default("CLEARED")
+  hostelNote      String?
+  labStatus       String   @default("CLEARED")
+  labNote         String?
+  proctorStatus   String   @default("CLEARED")
+  proctorNote     String?
+  examHall        String   @default("NB-101")
+  examSeat        String   @default("Seat 14")
+  examDate        String   @default("26.10.2026")
+  examSitting     String   @default("1st Sitting (10:00 AM - 12:00 Noon)")
+  admitCardStatus String   @default("UNLOCKED") // "UNLOCKED" | "LOCKED_DUES" | "PROVISIONAL"
+  reviewRequested Boolean  @default(false)
+  reviewNote      String?
+  updatedBy       String?
+  updatedAt       DateTime @updatedAt
+  createdAt       DateTime @default(now())
+
+  @@unique([rollNo, term])
+  @@index([studentId])
+  @@index([branchCode, semester])
+}
+
+model GatePassRequest {
+  id              String   @id @default(cuid())
+  passNo          String   @unique // e.g. "GP-2026-00104"
+  studentId       String
+  rollNo          String
+  studentName     String
+  branchCode      String
+  semester        Int
+  hostelName      String   @default("Aryabhatta Boys Hostel")
+  hostelRoom      String   @default("B-204")
+  passType        String   @default("OVERNIGHT_HOSTEL") // "OVERNIGHT_HOSTEL" | "MEDICAL_CONDONATION" | "DAY_OUTPASS" | "HOME_VISIT"
+  reason          String
+  destination     String
+  fromDate        String
+  toDate          String
+  parentPhone     String?
+  proctorStatus   String   @default("PENDING") // "PENDING" | "APPROVED" | "REJECTED"
+  proctorBy       String?
+  proctorNote     String?
+  wardenStatus    String   @default("PENDING") // "PENDING" | "APPROVED" | "REJECTED"
+  wardenBy        String?
+  wardenNote      String?
+  securityQrCode  String?  // generated when approved
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([studentId])
+  @@index([rollNo])
+}
+
+model RoomAllocation {
+  id          String   @id @default(cuid())
+  roomNo      String   // e.g. "NB-101", "CS-201", "BS-002", "ME-204"
+  building    String   @default("Main Academic Block")
+  capacity    Int      @default(60)
+  date        String   // e.g. "26.10.2026"
+  timeSlot    String   // e.g. "10:00 AM - 12:00 Noon"
+  purpose     String   // "EXAM_SITTING" | "CLASSROOM_LECTURE" | "RECTA_REMEDIAL" | "PLACEMENT_DRIVE"
+  title       String   // e.g. "Mid-Term Sitting (CY201/CY202)" or "CS30101 Recta Batch"
+  unitCode    String   // e.g. "EXAM", "CSE", "TNP"
+  bookedBy    String
+  studentCount Int     @default(30)
+  createdAt   DateTime @default(now())
+
+  @@index([roomNo, date])
+}
+
+model PlacementDrive {
+  id                String   @id @default(cuid())
+  companyName       String
+  roleTitle         String
+  packageCtc        String   // e.g. "9.5 LPA"
+  driveDate         String
+  venueRoom         String   @default("Auditorium / TNP-101")
+  minCgpa           Float    @default(7.0)
+  maxBacklogs       Int      @default(0)
+  minAttendance     Float    @default(75.0)
+  eligibleBranches  String[] @default(["CSE", "AIML", "ECE"])
+  eligibleSemester  Int      @default(5)
+  status            String   @default("OPEN") // "OPEN" | "SHORTLISTED" | "COMPLETED"
+  appliedRollNos    String[] @default([])
+  createdAt         DateTime @default(now())
+}
+
+model OfficialCertificate {
+  id            String   @id @default(cuid())
+  certNo        String   @unique // e.g. "CGU/REG/BON/2026/001"
+  studentId     String
+  rollNo        String
+  studentName   String
+  branchCode    String
+  semester      Int
+  certType      String   // "BONAFIDE" | "INTERNSHIP_NOC" | "CHARACTER" | "MIGRATION"
+  purpose       String   // e.g. "Education Loan / National Scholarship Portal"
+  status        String   @default("ISSUED") // "PENDING" | "ISSUED" | "REJECTED"
+  approvedBy    String?  @default("Registrar (REG)")
+  verifyCode    String   // QR verification hash
+  issuedAt      DateTime @default(now())
+
+  @@index([studentId])
+  @@index([rollNo])
+}
+
+
+// ===========================================================================
+// Phase 11 — Indian Railways (IRCTC) Inspired Master Group Timetable,
+// Exam Room Preemption / Automatic Vacant Room Shift & Seat Reservation Engine
+// Hierarchy: Course (B.Tech CSE) -> Semester (1..8) -> Group (Group 1..10)
+// ===========================================================================
+
+model GroupTimetableSlot {
+  id            String   @id @default(cuid())
+  courseCode    String   // e.g. "CSE", "ECE", "AIML", "ME"
+  courseName    String   // e.g. "B.Tech - CSE"
+  semester      Int      // 1..8
+  groupNo       Int      // 1..10 (e.g. Group 1 .. Group 10)
+  studentCount  Int      @default(60)
+  dayOfWeek     String   // "MONDAY" | "TUESDAY" | "WEDNESDAY" | "THURSDAY" | "FRIDAY" | "SATURDAY"
+  timeSlot      String   // "09:00 AM - 10:00 AM" | "10:00 AM - 12:00 Noon" | "02:00 PM - 04:00 PM"
+  subjectCode   String   // e.g. "CS101"
+  subjectName   String   // e.g. "Programming for Problem Solving"
+  facultyName   String   // e.g. "Prof. R. K. Sharma"
+  homeRoomNo    String   // e.g. "NB-101"
+  building      String   @default("New Academic Block")
+  status        String   @default("CONFIRMED") // "DRAFT" | "CONFIRMED"
+  confirmedBy   String?
+  confirmedAt   DateTime?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([courseCode, semester, groupNo])
+  @@index([homeRoomNo, dayOfWeek, timeSlot])
+}
+
+model ExamRoomRequisition {
+  id                    String   @id @default(cuid())
+  pnrNo                 String   @unique // e.g. "PNR-EXAM-2610-NB101"
+  eventTitle            String   // e.g. "Mid-Sem Examination (Odd 2026-27)"
+  eventType             String   @default("EXAM") // "EXAM" | "EVENT" | "PLACEMENT_TEST"
+  examDate              String   // e.g. "26.10.2026"
+  dayOfWeek             String   // e.g. "MONDAY"
+  timeSlot              String   // e.g. "10:00 AM - 12:00 Noon"
+  roomNo                String   // e.g. "NB-101"
+  building              String   @default("New Academic Block")
+  roomCapacity          Int      @default(60)
+  // Which Exam Cohort(s) are booked into this room (like train passengers)
+  bookedCourseA         String   // e.g. "CSE Sem 1 - Group 1"
+  bookedSubjectA        String   // e.g. "CS101 - Programming in C"
+  bookedRollStartA      String   // e.g. "2601020001"
+  bookedRollEndA        String   // e.g. "2601020030"
+  bookedCountA          Int      @default(30)
+  bookedCourseB         String?  // optional interleaved 2nd cohort for anti-cheating bench split
+  bookedSubjectB        String?  // e.g. "EC301 - Digital Signals"
+  bookedRollStartB      String?  // e.g. "2401040001"
+  bookedRollEndB        String?  // e.g. "2401040030"
+  bookedCountB          Int      @default(0)
+  // What happened to the regular class that was scheduled in this room?
+  displacedCourse       String?  // e.g. "B.Tech CSE · Sem 3 · Group 2"
+  displacedSubject      String?  // e.g. "CS201 - Data Structures (Prof. A. Das)"
+  displacedAction       String   @default("SHIFTED_TO_VACANT") // "NONE" | "SHIFTED_TO_VACANT" | "CANCELLED_CLASS"
+  shiftedToRoomNo       String?  // e.g. "BS-004" (automatically reserved vacant room!)
+  seatMapJson           Json?    // Bench-by-bench IRCTC seat reservation map (Row 1..10, Seat A..F)
+  bookedBy              String
+  createdAt             DateTime @default(now())
+
+  @@index([roomNo, examDate, timeSlot])
+}
+
+
+model CampusRoomBlueprint {
+  id               String   @id @default(cuid())
+  roomNo           String   @unique // e.g. "NB-101", "CS-201", "BS-001"
+  building         String   // e.g. "New Academic Block"
+  floor            String   @default("1st Floor")
+  roomType         String   @default("LECTURE_HALL") // "LECTURE_HALL" | "EXAM_HALL" | "LAB" | "AUDITORIUM"
+  benchColumns     Int      @default(3)  // Number of bench columns across the room width (e.g. Left, Middle, Right)
+  benchesPerColumn Int      @default(5)  // Number of benches in each column (rows deep)
+  totalBenches     Int      @default(15) // benchColumns * benchesPerColumn
+  seatsPerBench    Int      @default(4)  // 1..6 seats per bench designed by admin
+  totalCapacity    Int      @default(60) // totalBenches * seatsPerBench
+  notes            String?  // e.g. "CSE Sem 1 Group 1 Home Room"
+  isActive         Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([building])
+}
+
+model GroupTimetableConfig {
+  id          String   @id @default(cuid())
+  courseCode  String
+  courseName  String   @default("B.Tech - CSE")
+  semester    Int
+  groupNo     Int
+  homeRoomNo  String   @default("NB-101")
+  daysJson    Json     // string[] e.g. ["MONDAY", "TUESDAY", ...]
+  periodsJson Json     // string[] e.g. ["09:00 AM - 10:00 AM", "10:00 AM - 11:00 AM", ...]
+  status      String   @default("CONFIRMED")
+  updatedBy   String?
+  updatedAt   DateTime @updatedAt
+  createdAt   DateTime @default(now())
+
+  @@unique([courseCode, semester, groupNo])
+}
+
+// ===========================================================================
+// Joint decisions — how several units decide something together and then
+// carry it out. One unit raises a matter and names the units that must weigh
+// in; each of those units records ONE position; the matter is concluded with
+// a written resolution; the resolution is broken into action items owned by
+// units, whose completion notes form the Action Taken Report.
+// ===========================================================================
+
+model Decision {
+  id           String    @id @default(cuid())
+  refNo        String    @unique // human-quotable, e.g. "DEC-2026-0007"
+  title        String
+  summary      String // the matter: background and what is proposed
+  originUnitId String
+  raisedById   String
+  status       String    @default("OPEN") // OPEN | DECIDED | REJECTED | WITHDRAWN
+  resolution   String? // what was decided, and why
+  decidedById  String?
+  decidedAt    DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  originUnit Unit             @relation("UnitDecisionsOriginated", fields: [originUnitId], references: [id])
+  raisedBy   User             @relation("DecisionsRaised", fields: [raisedById], references: [id])
+  decidedBy  User?            @relation("DecisionsConcluded", fields: [decidedById], references: [id])
+  units      DecisionUnit[]
+  comments   DecisionComment[]
+  actions    DecisionAction[]
+
+  @@index([status])
+  @@index([originUnitId])
+}
+
+// A unit that must weigh in, and its single recorded position.
+model DecisionUnit {
+  id              String    @id @default(cuid())
+  decisionId      String
+  unitId          String
+  stance          String    @default("PENDING") // PENDING | AGREE | OBJECT | ABSTAIN
+  note            String?
+  respondedByName String?
+  respondedAt     DateTime?
+
+  decision Decision @relation(fields: [decisionId], references: [id], onDelete: Cascade)
+  unit     Unit     @relation("UnitDecisionPositions", fields: [unitId], references: [id])
+
+  @@unique([decisionId, unitId])
+  @@index([unitId])
+}
+
+model DecisionComment {
+  id         String   @id @default(cuid())
+  decisionId String
+  authorId   String
+  authorName String
+  body       String
+  createdAt  DateTime @default(now())
+
+  decision Decision @relation(fields: [decisionId], references: [id], onDelete: Cascade)
+
+  @@index([decisionId])
+}
+
+// What a unit must do because of the decision, by when, and what it did.
+model DecisionAction {
+  id              String    @id @default(cuid())
+  decisionId      String
+  title           String
+  ownerUnitId     String
+  dueDate         DateTime?
+  status          String    @default("OPEN") // OPEN | DONE
+  completionNote  String? // the "action taken"
+  completedByName String?
+  completedAt     DateTime?
+  createdAt       DateTime  @default(now())
+
+  decision  Decision @relation(fields: [decisionId], references: [id], onDelete: Cascade)
+  ownerUnit Unit     @relation("UnitDecisionActions", fields: [ownerUnitId], references: [id])
+
+  @@index([decisionId])
+  @@index([ownerUnitId, status])
+}
+
+// ===========================================================================
+// Shared resource desk — things one unit owns and other units can use: labs,
+// halls, rooms, equipment, vehicles. A unit lists a resource; another unit
+// requests a time slot; the owning unit approves or declines. A slot can never
+// be approved twice, so double-booking is prevented rather than detected.
+// ===========================================================================
+
+model SharedResource {
+  id               String   @id @default(cuid())
+  name             String
+  kind             String   @default("ROOM") // ROOM | LAB | HALL | EQUIPMENT | VEHICLE | OTHER
+  ownerUnitId      String
+  location         String?
+  capacity         Int?
+  description      String?
+  requiresApproval Boolean  @default(true) // false: a free slot is confirmed at once
+  isActive         Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  ownerUnit Unit              @relation("UnitResourcesOwned", fields: [ownerUnitId], references: [id])
+  bookings  ResourceBooking[]
+
+  @@index([ownerUnitId])
+}
+
+model ResourceBooking {
+  id               String    @id @default(cuid())
+  refNo            String    @unique // e.g. "BKG-2026-0042"
+  resourceId       String
+  requestingUnitId String
+  requestedById    String
+  purpose          String
+  startAt          DateTime
+  endAt            DateTime
+  status           String    @default("PENDING") // PENDING | APPROVED | DECLINED | CANCELLED
+  decisionNote     String?
+  decidedByName    String?
+  decidedAt        DateTime?
+  createdAt        DateTime  @default(now())
+
+  resource       SharedResource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  requestingUnit Unit           @relation("UnitResourceBookings", fields: [requestingUnitId], references: [id])
+  requestedBy    User           @relation("ResourceBookingsMade", fields: [requestedById], references: [id])
+
+  @@index([resourceId, startAt])
+  @@index([requestingUnitId])
+  @@index([status])
+}
+
+// ===========================================================================
+// Department-to-department requests — one unit formally asks another for
+// something (a list, a clearance, a signature, a service) and both can see
+// where it stands. Separate from `Request`, which is a student asking a unit.
+//   OPEN -> IN_PROGRESS -> DONE -> CLOSED   (the asking unit confirms)
+//   OPEN -> DECLINED                        (with a reason)
+//   OPEN / IN_PROGRESS -> CANCELLED         (the asking unit withdraws)
+//   DONE -> IN_PROGRESS                     (the asking unit reopens)
+// ===========================================================================
+
+model UnitRequest {
+  id            String    @id @default(cuid())
+  refNo         String    @unique // e.g. "IDR-2026-0031"
+  fromUnitId    String
+  toUnitId      String
+  raisedById    String
+  title         String
+  details       String
+  priority      String    @default("NORMAL") // NORMAL | URGENT
+  neededBy      DateTime?
+  status        String    @default("OPEN")
+  handledByName String? // who in the receiving unit picked it up
+  outcomeNote   String? // what was done, or why it was declined
+  closedAt      DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  fromUnit Unit                 @relation("UnitRequestsSent", fields: [fromUnitId], references: [id])
+  toUnit   Unit                 @relation("UnitRequestsReceived", fields: [toUnitId], references: [id])
+  raisedBy User                 @relation("UnitRequestsRaised", fields: [raisedById], references: [id])
+  messages UnitRequestMessage[]
+
+  @@index([toUnitId, status])
+  @@index([fromUnitId, status])
+}
+
+// The conversation and status history, in order.
+model UnitRequestMessage {
+  id         String   @id @default(cuid())
+  requestId  String
+  authorName String
+  unitCode   String? // which side the author spoke for
+  kind       String   @default("MESSAGE") // MESSAGE | STATUS
+  body       String
+  createdAt  DateTime @default(now())
+
+  request UnitRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  @@index([requestId])
+}
+
+// ---------------------------------------------------------------------------
+// Operations tables created at runtime by raw SQL (lib/institution-registry.ts
+// and app/api/operations/*). They are read and written with $queryRawUnsafe /
+// $executeRawUnsafe, not through these models. The models below were
+// introspected from the live database so that Prisma knows the tables exist:
+// without them, `prisma db push` would DROP all thirteen. If you change a
+// CREATE TABLE statement in the code, change the matching model here too.
+// ---------------------------------------------------------------------------
+
+model InstitutionProfile {
+  id                  String   @id
+  universityName      String   @default("C.V. Raman Global University")
+  shortCode           String   @default("CGU")
+  academicYear        String   @default("2026-27")
+  activeTerm          String   @default("Odd Semester 2026-27")
+  cityState           String   @default("Bhubaneswar, Odisha")
+  defaultGroupSize    Int      @default(60)
+  defaultGroupsPerSem Int      @default(10)
+  updatedAt           DateTime @default(now())
+}
+
+model InstitutionCourse {
+  id                String   @id
+  code              String   @unique
+  name              String
+  degree            String   @default("B.Tech")
+  schoolName        String   @default("School of Engineering")
+  totalSemesters    Int      @default(8)
+  groupsPerSemester Int      @default(10)
+  defaultBuilding   String   @default("New Academic Block")
+  homeRoomPrefix    String   @default("NB-1")
+  createdAt         DateTime @default(now())
+}
+
+model InstitutionSubject {
+  id          String   @id
+  courseCode  String
+  semester    Int      @default(1)
+  subjectCode String
+  subjectName String
+  facultyName String   @default("Department Faculty")
+  createdAt   DateTime @default(now())
+}
+
+model ExamScriptEvaluation {
+  id                String   @id
+  barcodeNo         String   @unique
+  challanNo         String
+  rollNo            String
+  studentName       String
+  courseCode        String
+  semester          Int      @default(1)
+  subjectCode       String
+  subjectName       String
+  credits           Int      @default(4)
+  internalMarks     Float    @default(26)
+  externalMarks     Float    @default(58)
+  totalMarks        Float    @default(84)
+  letterGrade       String   @default("A+")
+  gradePoints       Int      @default(9)
+  co1Pct            Float    @default(85)
+  co2Pct            Float    @default(82)
+  co3Pct            Float    @default(88)
+  poAttainmentLevel Float    @default(2.7)
+  evaluatorName     String   @default("Prof. S. K. Nayak")
+  status            String   @default("EVALUATED")
+  updatedAt         DateTime @default(now())
+}
+
+model StudentSemesterTranscript {
+  id              String   @id
+  transcriptNo    String   @unique
+  rollNo          String
+  studentName     String
+  courseCode      String
+  semester        Int      @default(1)
+  sgpa            Float    @default(8.65)
+  cgpa            Float    @default(8.52)
+  creditsEarned   Int      @default(22)
+  activeBacklogs  Int      @default(0)
+  abcAccountId    String
+  resultStatus    String   @default("PASS_FIRST_CLASS_DISTINCTION")
+  publishedStatus String   @default("PUBLISHED")
+  updatedAt       DateTime @default(now())
+}
+
+model PlacementDriveHub {
+  id                 String   @id
+  driveCode          String   @unique
+  companyName        String
+  roleTitle          String
+  packageLpa         Float    @default(12.0)
+  driveDate          String
+  venueRoom          String   @default("CS-101")
+  minCgpa            Float    @default(7.5)
+  maxBacklogs        Int      @default(0)
+  minAttendancePct   Float    @default(75.0)
+  requireNoDuesClear Boolean  @default(true)
+  eligibleCourses    String   @default("CSE,AIML,ECE,IT")
+  shortlistedCount   Int      @default(0)
+  offeredCount       Int      @default(0)
+  status             String   @default("OPEN_FOR_SHORTLIST")
+  createdAt          DateTime @default(now())
+}
+
+model PlacementShortlistRecord {
+  id            String   @id
+  driveCode     String
+  companyName   String
+  roleTitle     String
+  packageLpa    Float    @default(12.0)
+  rollNo        String
+  studentName   String
+  courseCode    String
+  semester      Int      @default(5)
+  cgpa          Float    @default(8.5)
+  backlogs      Int      @default(0)
+  attendancePct Float    @default(88.0)
+  noDuesClear   Boolean  @default(true)
+  roundStatus   String   @default("SHORTLISTED")
+  offerRefNo    String?
+  updatedAt     DateTime @default(now())
+}
+
+model ExamHallBundleChallan {
+  id              String   @id
+  challanNo       String   @unique
+  requisitionId   String
+  roomNo          String
+  examDate        String
+  timeSlot        String
+  totalAllotted   Int      @default(60)
+  presentCount    Int      @default(58)
+  absentRollNos   Json
+  ufmRollNos      Json
+  invigilatorName String
+  bundleStatus    String   @default("SUBMITTED_TO_COE")
+  submittedAt     DateTime @default(now())
+}
+
+model InvigilationDuty {
+  id               String   @id
+  requisitionId    String
+  pnrNo            String
+  examDate         String
+  dayOfWeek        String
+  timeSlot         String
+  roomNo           String
+  building         String
+  chiefFacultyName String
+  chiefDept        String   @default("CSE")
+  coFacultyName    String
+  coDept           String   @default("ECE")
+  clashCheckNote   String   @default("Verified 0 regular classes in slot")
+  status           String   @default("ASSIGNED")
+  swapRequestedBy  String?
+  swappedWith      String?
+  attendanceMarked Boolean  @default(false)
+  createdAt        DateTime @default(now())
+}
+
+model FacultyLeaveSubstitute {
+  id                    String   @id
+  leaveDate             String
+  dayOfWeek             String
+  timeSlot              String
+  absentFacultyName     String
+  leaveReason           String
+  courseCode            String
+  semester              Int      @default(1)
+  groupNo               Int      @default(1)
+  roomNo                String
+  subjectCode           String
+  subjectName           String
+  substituteFacultyName String
+  substituteReason      String   @default("Free in ChronoGrid during this slot (Same Dept)")
+  status                String   @default("CONFIRMED")
+  createdAt             DateTime @default(now())
+}
+
+model CourseFileDossier {
+  id                  String   @id
+  dossierNo           String   @unique
+  courseCode          String
+  semester            Int      @default(1)
+  subjectCode         String
+  subjectName         String
+  facultyName         String
+  weeklyLectures      Int      @default(4)
+  allottedRooms       String   @default("NB-101, NB-102")
+  avgAttendancePct    Float    @default(86.4)
+  rectaStudentCount   Int      @default(1)
+  assignmentsCount    Int      @default(3)
+  coPoAttainment      String   @default("Level 2.8 / 3.0 (NBA/NAAC Compliant)")
+  remedialActionTaken String
+  iqacStatus          String   @default("VERIFIED_BY_IQAC")
+  generatedAt         DateTime @default(now())
+}
+
+model FeeUtrVerification {
+  id          String   @id
+  utrNumber   String   @unique
+  receiptNo   String?
+  rollNo      String
+  studentName String
+  branchCode  String
+  semester    Int      @default(5)
+  amountPaid  Float
+  paymentMode String   @default("UPI / NEFT")
+  status      String   @default("PENDING_VERIFICATION")
+  verifiedBy  String?
+  createdAt   DateTime @default(now())
+}
+
+model AssetIssueLog {
+  id          String   @id
+  issueCode   String   @unique
+  unitCode    String
+  assetType   String
+  itemTitle   String
+  rollNo      String
+  studentName String
+  branchCode  String
+  semester    Int      @default(5)
+  fineAmount  Float    @default(0)
+  status      String   @default("HOLD_ACTIVE")
+  issuedBy    String
+  createdAt   DateTime @default(now())
+}

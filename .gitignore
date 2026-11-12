@@ -1,0 +1,20 @@
+node_modules/
+.next/
+out/
+build/
+dist/
+venv/
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+*.bak
+.DS_Store
+*.tsbuildinfo
+next-env.d.ts
+
+# Old one-command updater bundles: they embed outdated copies of the source
+campussync_updates.zip
+install_campussync_updates.mjs

@@ -1,0 +1,17 @@
+fastapi==0.111.0
+uvicorn[standard]==0.30.1
+groq==0.9.0
+httpx==0.27.0
+python-dotenv==1.0.1
+pydantic==2.7.4
+
+# Optional — enable the publish-time date conflict guard to also read
+# attachments (PDF text, scanned-PDF/image OCR via Groq vision, and .docx).
+# The agent runs fine without these; attachment parsing is simply skipped.
+pymupdf>=1.24.0
+pillow>=10.2.0
+python-docx>=1.1.0
+
+# Phase 4 (Guardian) — the local embedding service (embedder.py).
+# Optional: without it the guardian degrades to deterministic checks.
+# sentence-transformers>=3.0.0
