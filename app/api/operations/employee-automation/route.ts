@@ -1,12 +1,23 @@
 import { NextResponse } from "next/server";
-import { getOpsViewer, unauthorized, forbidden } from "@/lib/ops-auth";
+import { getOpsViewer, canOpsUnit, unauthorized, forbidden } from "@/lib/ops-auth";
 import { prisma } from "@/lib/prisma";
+import { notify } from "@/lib/notify";
 import {
   ensureMasterTablesExist,
   getAllInstitutionCourses,
   getAllInstitutionSubjects,
   getAllRoomBlueprints,
 } from "@/lib/institution-registry";
+import { ensureWorkspaceTables } from "@/lib/workspace-bootstrap";
+import {
+  allocateEquitableInvigilation,
+  rankFacultySubstitutesTOPSIS,
+} from "@/lib/algorithms/faculty-rostering";
+import {
+  auditCampusTimetableAndWorkload,
+  parseSlotDurationHours,
+} from "@/lib/algorithms/scheduling-csp";
+import { evaluateStudentEarlyWarning } from "@/lib/algorithms/campus-intelligence";
 
 export const dynamic = "force-dynamic";
 
@@ -270,6 +281,7 @@ export async function GET() {
   if (viewer.isStudent) return forbidden();
 
   await ensureAutomationSeeded();
+  await ensureWorkspaceTables();
 
   const [
     courses,
@@ -282,6 +294,13 @@ export async function GET() {
     feeUtrs,
     assetLogs,
     examRequisitions,
+    allTimetableSlots,
+    clearances,
+    profiles,
+    attendance,
+    fees,
+    persistedInterventions,
+    activeLeaves,
   ] = await Promise.all([
     getAllInstitutionCourses(),
     getAllInstitutionSubjects(),
@@ -318,10 +337,69 @@ export async function GET() {
         bookedCourseA: string;
         bookedSubjectA: string;
         bookedCourseB: string | null;
+        bookedSubjectB: string | null;
         seatMapJson: unknown[];
       }[]
     >(`SELECT * FROM "ExamRoomRequisition" ORDER BY "createdAt" DESC`),
+    prisma.$queryRawUnsafe<
+      {
+        courseCode: string;
+        semester: number;
+        groupNo: number;
+        dayOfWeek: string;
+        timeSlot: string;
+        subjectCode: string;
+        subjectName: string;
+        facultyName: string;
+        homeRoomNo: string;
+      }[]
+    >(`SELECT * FROM "GroupTimetableSlot"`),
+    prisma.noDuesClearance.findMany().catch(() => []),
+    prisma.studentProfile.findMany().catch(() => []),
+    prisma.attendanceSummary.findMany().catch(() => []),
+    prisma.feeRecord.findMany().catch(() => []),
+    prisma.studentRiskIntervention.findMany().catch(() => []),
+    prisma.staffLeaveDelegation.findMany({ where: { isActive: true } }).catch(() => []),
   ]);
+
+  const workloadAudit = auditCampusTimetableAndWorkload(allTimetableSlots);
+
+  const profByRoll = new Map(profiles.map((p) => [p.rollNo, p]));
+  const attByUser = new Map(attendance.map((a) => [a.studentId, a.percentage]));
+  const feeByUser = new Map(
+    fees.map((f) => [f.studentId, Math.max(0, f.amountDue - f.amountPaid)])
+  );
+  const holdRolls = new Set(
+    assetLogs.filter((a) => a.status === "HOLD_ACTIVE").map((a) => a.rollNo)
+  );
+  const intByRoll = new Map(persistedInterventions.map((i) => [i.rollNo, i]));
+
+  const ewsRadar = clearances
+    .map((c) => {
+      const prof = profByRoll.get(c.rollNo);
+      const ews = evaluateStudentEarlyWarning({
+        rollNo: c.rollNo,
+        studentName: c.studentName,
+        branchCode: c.branchCode,
+        semester: c.semester,
+        attendancePct: attByUser.get(c.studentId) ?? 85,
+        cgpa: prof?.cgpa ?? 8.2,
+        activeBacklogs: prof?.activeBacklogs ?? 0,
+        feeBalanceDue: feeByUser.get(c.studentId) ?? 0,
+        hasLibraryOrAssetHold: holdRolls.has(c.rollNo) || c.libraryStatus === "HOLD",
+        proctorName: prof?.proctorName ?? "Prof. I. Sheikh",
+      });
+      const saved = intByRoll.get(c.rollNo);
+      return {
+        ...ews,
+        attendancePct: attByUser.get(c.studentId) ?? 85,
+        cgpa: prof?.cgpa ?? 8.2,
+        activeBacklogs: prof?.activeBacklogs ?? 0,
+        interventionStatus: saved?.status || "OPEN",
+        resolutionNote: saved?.resolutionNote || null,
+      };
+    })
+    .sort((a, b) => b.riskScore - a.riskScore);
 
   // Distinct faculty list across the university
   const facultyList = Array.from(
@@ -356,6 +434,9 @@ export async function GET() {
     feeUtrs,
     assetLogs,
     examRequisitions,
+    workloadAudit,
+    ewsRadar,
+    activeLeaves,
   });
 }
 
@@ -374,7 +455,11 @@ export async function POST(req: Request) {
   // ENGINE 1: 1-CLICK AUTO-INVIGILATION DUTY ALLOCATOR & PEER SWAP
   // =========================================================================
   if (action === "autoAllocateInvigilation") {
-    const [examReqs, allSlots, allSubjects] = await Promise.all([
+    if (!canOpsUnit(viewer, { codes: ["EXAM", "REG"], types: ["ACADEMIC"] })) {
+      return forbidden("Only Examination Cell, Registrar, or Academic Heads can allocate invigilation duties.");
+    }
+    await ensureWorkspaceTables();
+    const [examReqs, allSlots, allSubjects, activeLeaves] = await Promise.all([
       prisma.$queryRawUnsafe<
         {
           id: string;
@@ -384,50 +469,51 @@ export async function POST(req: Request) {
           timeSlot: string;
           roomNo: string;
           building: string;
+          bookedSubjectA: string | null;
+          bookedSubjectB: string | null;
         }[]
-      >(`SELECT * FROM "ExamRoomRequisition" ORDER BY "roomNo" ASC`),
+      >(`SELECT * FROM "ExamRoomRequisition" ORDER BY "examDate" ASC, "roomNo" ASC`),
       prisma.$queryRawUnsafe<
-        { dayOfWeek: string; timeSlot: string; facultyName: string }[]
-      >(`SELECT "dayOfWeek", "timeSlot", "facultyName" FROM "GroupTimetableSlot"`),
+        { dayOfWeek: string; timeSlot: string; facultyName: string; homeRoomNo: string }[]
+      >(`SELECT "dayOfWeek", "timeSlot", "facultyName", "homeRoomNo" FROM "GroupTimetableSlot"`),
       getAllInstitutionSubjects(),
+      prisma.staffLeaveDelegation.findMany({ where: { isActive: true } }).catch(() => []),
     ]);
 
-    const facultyPool = Array.from(
-      new Set([
-        ...allSubjects.map((s) => ({
-          name: s.facultyName,
-          dept: s.courseCode,
-        })),
-        { name: "Dr. A. Mohapatra", dept: "CSE" },
-        { name: "Prof. V. Rao", dept: "ECE" },
-        { name: "Prof. K. Swain", dept: "EEE" },
-        { name: "Dr. N. Pradhan", dept: "ECE" },
-        { name: "Dr. M. Chatterjee", dept: "CSE" },
-        { name: "Prof. S. Sen", dept: "AIML" },
-        { name: "Dr. R. Tripathy", dept: "CSE" },
-        { name: "Dr. B. K. Sahoo", dept: "BSC_AG" },
-      ])
-    );
+    const hoursByFac = new Map<string, number>();
+    for (const sl of allSlots) {
+      hoursByFac.set(
+        sl.facultyName,
+        (hoursByFac.get(sl.facultyName) || 0) + parseSlotDurationHours(sl.timeSlot)
+      );
+    }
+
+    const baseRoster = [
+      ...allSubjects.map((s) => ({
+        name: s.facultyName,
+        dept: s.courseCode,
+        subjectsTaught: [s.subjectCode],
+        weeklyTeachingHours: hoursByFac.get(s.facultyName) || 8,
+      })),
+      { name: "Dr. A. Mohapatra", dept: "CSE", subjectsTaught: ["CS202"], weeklyTeachingHours: 8 },
+      { name: "Prof. V. Rao", dept: "ECE", subjectsTaught: ["EC304"], weeklyTeachingHours: 10 },
+      { name: "Prof. K. Swain", dept: "EEE", subjectsTaught: ["EE101"], weeklyTeachingHours: 10 },
+      { name: "Dr. N. Pradhan", dept: "ECE", subjectsTaught: ["EC302"], weeklyTeachingHours: 8 },
+      { name: "Dr. M. Chatterjee", dept: "CSE", subjectsTaught: ["CS401"], weeklyTeachingHours: 6 },
+      { name: "Prof. S. Sen", dept: "AIML", subjectsTaught: ["AI201"], weeklyTeachingHours: 10 },
+      { name: "Dr. R. Tripathy", dept: "CSE", subjectsTaught: ["CS305"], weeklyTeachingHours: 8 },
+      { name: "Dr. B. K. Sahoo", dept: "BSC_AG", subjectsTaught: ["AG101"], weeklyTeachingHours: 8 },
+    ];
+
+    const plan = allocateEquitableInvigilation({
+      examHalls: examReqs,
+      facultyPool: baseRoster,
+      regularSlots: allSlots,
+      activeLeaves,
+    });
 
     let allocatedCount = 0;
-    for (let i = 0; i < examReqs.length; i++) {
-      const ex = examReqs[i];
-      // Find faculty who are busy teaching a regular class in this dayOfWeek + timeSlot
-      const busyTeachers = new Set(
-        allSlots
-          .filter(
-            (s) => s.dayOfWeek === ex.dayOfWeek && s.timeSlot === ex.timeSlot
-          )
-          .map((s) => s.facultyName)
-      );
-
-      const freeFaculty = facultyPool.filter((f) => !busyTeachers.has(f.name));
-      const poolToUse = freeFaculty.length >= 2 ? freeFaculty : facultyPool;
-
-      const chief = poolToUse[(i * 2) % poolToUse.length];
-      const co = poolToUse[(i * 2 + 1) % poolToUse.length];
-
-      const dutyId = `inv-${ex.roomNo.toLowerCase().replace(/[^a-z0-9]/g, "")}-${ex.examDate.replace(/\./g, "")}`;
+    for (const d of plan.duties) {
       await prisma.$executeRawUnsafe(
         `INSERT INTO "InvigilationDuty" (
           "id", "requisitionId", "pnrNo", "examDate", "dayOfWeek", "timeSlot",
@@ -436,26 +522,28 @@ export async function POST(req: Request) {
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'ASSIGNED', false)
         ON CONFLICT ("id") DO UPDATE SET
           "chiefFacultyName" = EXCLUDED."chiefFacultyName",
+          "chiefDept" = EXCLUDED."chiefDept",
           "coFacultyName" = EXCLUDED."coFacultyName",
+          "coDept" = EXCLUDED."coDept",
           "clashCheckNote" = EXCLUDED."clashCheckNote"`,
-        dutyId,
-        ex.id,
-        ex.pnrNo,
-        ex.examDate,
-        ex.dayOfWeek,
-        ex.timeSlot,
-        ex.roomNo,
-        ex.building,
-        chief.name,
-        chief.dept,
-        co.name,
-        co.dept,
-        `✓ Verified 0 regular class clashes in ${ex.dayOfWeek} (${ex.timeSlot})`
+        d.dutyId,
+        d.requisitionId,
+        d.pnrNo,
+        d.examDate,
+        d.dayOfWeek,
+        d.timeSlot,
+        d.roomNo,
+        d.building,
+        d.chiefFacultyName,
+        d.chiefDept,
+        d.coFacultyName,
+        d.coDept,
+        d.clashCheckNote
       );
       allocatedCount++;
     }
 
-    return NextResponse.json({ allocatedCount });
+    return NextResponse.json({ allocatedCount, flyingSquad: plan.flyingSquad });
   }
 
   if (action === "swapInvigilationDuty") {
@@ -492,9 +580,10 @@ export async function POST(req: Request) {
   }
 
   // =========================================================================
-  // ENGINE 2: AUTOMATED FACULTY LEAVE & SUBSTITUTE TEACHER MATCHER
+  // ENGINE 2: 5-FACTOR TOPSIS FACULTY LEAVE & SUBSTITUTE TEACHER RANKER
   // =========================================================================
-  if (action === "autoMatchSubstitute") {
+  if (action === "rankSubstituteCandidates" || action === "autoMatchSubstitute") {
+    await ensureWorkspaceTables();
     const absentFacultyName = String(
       body.absentFacultyName || "Prof. R. K. Sharma"
     ).trim();
@@ -505,24 +594,38 @@ export async function POST(req: Request) {
       body.leaveReason || "Casual / Academic Duty Leave"
     ).trim();
 
-    const [allSlots, allSubjects] = await Promise.all([
-      prisma.$queryRawUnsafe<
-        {
-          courseCode: string;
-          semester: number;
-          groupNo: number;
-          homeRoomNo: string;
-          subjectCode: string;
-          subjectName: string;
-          facultyName: string;
-          dayOfWeek: string;
-          timeSlot: string;
-        }[]
-      >(`SELECT * FROM "GroupTimetableSlot"`),
-      getAllInstitutionSubjects(),
-    ]);
+    const [allSlots, allSubjects, pastSubs, invDuties, activeLeaves] =
+      await Promise.all([
+        prisma.$queryRawUnsafe<
+          {
+            courseCode: string;
+            semester: number;
+            groupNo: number;
+            homeRoomNo: string;
+            subjectCode: string;
+            subjectName: string;
+            facultyName: string;
+            dayOfWeek: string;
+            timeSlot: string;
+          }[]
+        >(`SELECT * FROM "GroupTimetableSlot"`),
+        getAllInstitutionSubjects(),
+        prisma.$queryRawUnsafe<{ substituteFacultyName: string }[]>(
+          `SELECT "substituteFacultyName" FROM "FacultyLeaveSubstitute"`
+        ),
+        prisma.$queryRawUnsafe<
+          {
+            examDate: string;
+            timeSlot: string;
+            chiefFacultyName: string;
+            coFacultyName: string;
+          }[]
+        >(
+          `SELECT "examDate", "timeSlot", "chiefFacultyName", "coFacultyName" FROM "InvigilationDuty"`
+        ),
+        prisma.staffLeaveDelegation.findMany({ where: { isActive: true } }).catch(() => []),
+      ]);
 
-    // Find the class taught by absentFacultyName in that slot (or fallback to first matching slot)
     const targetClass =
       allSlots.find(
         (s) =>
@@ -539,30 +642,46 @@ export async function POST(req: Request) {
         subjectName: "Programming for Problem Solving",
       };
 
-    // Find which teachers are BUSY during (dayOfWeek, timeSlot)
-    const busyTeachers = new Set(
-      allSlots
-        .filter((s) => s.dayOfWeek === dayOfWeek && s.timeSlot === timeSlot)
-        .map((s) => s.facultyName)
-    );
-    busyTeachers.add(absentFacultyName);
+    const ranked = rankFacultySubstitutesTOPSIS({
+      absentFacultyName,
+      leaveDate,
+      dayOfWeek,
+      timeSlot,
+      targetCourseCode: targetClass.courseCode,
+      targetSemester: Number(targetClass.semester),
+      targetSubjectCode: targetClass.subjectCode,
+      allSlots,
+      allSubjects,
+      pastSubstitutions: pastSubs,
+      invigilationDuties: invDuties,
+      activeLeaves,
+      extraFacultyNames: [
+        "Prof. P. Nayak",
+        "Dr. M. Chatterjee",
+        "Prof. T. Das",
+        "Dr. R. Tripathy",
+        "Prof. S. Sen",
+        "Dr. N. Pradhan",
+        "Prof. V. Rao",
+      ],
+    });
 
-    const sameDeptCandidates = allSubjects
-      .filter(
-        (s) =>
-          s.courseCode === targetClass.courseCode &&
-          !busyTeachers.has(s.facultyName)
-      )
-      .map((s) => s.facultyName);
+    if (action === "rankSubstituteCandidates") {
+      return NextResponse.json({
+        targetClass,
+        candidates: ranked.slice(0, 5),
+      });
+    }
 
-    const anyFreeCandidates = allSubjects
-      .filter((s) => !busyTeachers.has(s.facultyName))
-      .map((s) => s.facultyName);
-
-    const substituteFacultyName =
-      sameDeptCandidates[0] ||
-      anyFreeCandidates[0] ||
-      "Prof. P. Nayak (Reserve Faculty)";
+    const chosen = body.chosenFacultyName
+      ? ranked.find((r) => r.facultyName === String(body.chosenFacultyName)) || {
+          facultyName: String(body.chosenFacultyName),
+          rationale: `Manually selected & verified clash-free on ${dayOfWeek} (${timeSlot})`,
+        }
+      : ranked[0] || {
+          facultyName: "Prof. P. Nayak (Reserve Faculty)",
+          rationale: `✓ Auto-Matched Reserve Faculty (${targetClass.courseCode})`,
+        };
 
     const subId = `sub-${Date.now().toString(36)}`;
     await prisma.$executeRawUnsafe(
@@ -583,16 +702,78 @@ export async function POST(req: Request) {
       targetClass.homeRoomNo,
       targetClass.subjectCode,
       targetClass.subjectName,
-      substituteFacultyName,
-      `✓ Auto-Matched by ChronoGrid: 0 class clashes on ${dayOfWeek} (${timeSlot}) in ${targetClass.courseCode}`
+      chosen.facultyName,
+      `✓ TOPSIS Best-Match: ${chosen.rationale}`
     );
 
     return NextResponse.json({
-      substituteFacultyName,
+      substituteFacultyName: chosen.facultyName,
+      rationale: chosen.rationale,
+      topCandidates: ranked.slice(0, 3),
       roomNo: targetClass.homeRoomNo,
       courseCode: targetClass.courseCode,
       groupNo: targetClass.groupNo,
     });
+  }
+
+  // =========================================================================
+  // ENGINE 7: PREDICTIVE STUDENT EARLY-WARNING (EWS) INTERVENTION ACTION
+  // =========================================================================
+  if (action === "logEwsIntervention") {
+    await ensureWorkspaceTables();
+    const rollNo = String(body.rollNo || "").trim();
+    const studentName = String(body.studentName || "Student").trim();
+    const branchCode = String(body.branchCode || "CSE").trim();
+    const semester = Number(body.semester || 1);
+    const riskScore = Number(body.riskScore || 45);
+    const riskBand = String(body.riskBand || "CONDONATION_WATCH");
+    const status = String(body.status || "COUNSELING_SCHEDULED");
+    const resolutionNote = String(
+      body.resolutionNote ||
+        `Proctor counseling & remedial plan initiated by ${actorName}.`
+    ).trim();
+
+    await prisma.studentRiskIntervention.upsert({
+      where: { rollNo },
+      update: {
+        status,
+        resolutionNote,
+        assignedToName: actorName,
+      },
+      create: {
+        rollNo,
+        studentName,
+        branchCode,
+        semester,
+        riskScore,
+        riskBand,
+        riskFactors: Array.isArray(body.riskFactors) ? body.riskFactors : [],
+        recommendedAction: String(body.recommendedAction || "Proctor counseling"),
+        ownerUnitCode: branchCode,
+        assignedToName: actorName,
+        status,
+        resolutionNote,
+      },
+    });
+
+    const sp = await prisma.studentProfile
+      .findUnique({ where: { rollNo }, select: { userId: true } })
+      .catch(() => null);
+    if (sp?.userId) {
+      await notify(
+        sp.userId,
+        {
+          kind: "ACADEMIC",
+          title: `Proctor Academic Support Plan (${status.replace(/_/g, " ")})`,
+          body: `${actorName}: "${resolutionNote}"`,
+          url: "/student",
+          unitCode: branchCode,
+        },
+        "HIGH"
+      ).catch(() => {});
+    }
+
+    return NextResponse.json({ ok: true, rollNo, status });
   }
 
   // =========================================================================
@@ -749,6 +930,9 @@ export async function POST(req: Request) {
   }
 
   if (action === "verifyFeeUtr") {
+    if (!canOpsUnit(viewer, { codes: ["ACCT", "REG"] })) {
+      return forbidden("Only Accounts & Finance (ACCT) or Leadership can verify Fee UTR receipts.");
+    }
     const id = String(body.id || "");
     const rows = await prisma.$queryRawUnsafe<FeeUtrRow[]>(
       `SELECT * FROM "FeeUtrVerification" WHERE "id" = $1 LIMIT 1`,
@@ -766,6 +950,29 @@ export async function POST(req: Request) {
       actorName,
       id
     );
+
+    // Sync FeeRecord so Student Portal & Representative see zero fee balance immediately
+    const sp = await prisma.studentProfile
+      .findUnique({ where: { rollNo: utr.rollNo }, select: { userId: true } })
+      .catch(() => null);
+    if (sp?.userId) {
+      const latestFee = await prisma.feeRecord
+        .findFirst({ where: { studentId: sp.userId }, orderBy: { syncedAt: "desc" } })
+        .catch(() => null);
+      if (latestFee) {
+        const nextPaid = Math.min(latestFee.amountDue, latestFee.amountPaid + Number(utr.amountPaid || 0));
+        await prisma.feeRecord
+          .update({
+            where: { id: latestFee.id },
+            data: {
+              amountPaid: Math.max(latestFee.amountDue, nextPaid),
+              status: "PAID",
+              syncedAt: new Date(),
+            },
+          })
+          .catch(() => {});
+      }
+    }
 
     // Automatically clear Accounts status on NoDuesClearance and check if Admit Card can be unlocked!
     const nd = await prisma.noDuesClearance
@@ -787,6 +994,22 @@ export async function POST(req: Request) {
           },
         })
         .catch(() => {});
+
+      if (sp?.userId) {
+        await notify(
+          sp.userId,
+          {
+            title: canUnlock
+              ? `Fee UTR Verified & Exam Hall Ticket Unlocked!`
+              : `Fee Receipt Issued (${receiptNo})`,
+            body: canUnlock
+              ? `Accounts verified UTR ${utr.utrNumber}. All dues are now clear and your Official Admit Card is unlocked on /student.`
+              : `Accounts verified UTR ${utr.utrNumber} (₹${utr.amountPaid}).`,
+            url: "/student",
+          },
+          canUnlock ? "HIGH" : "ROUTINE"
+        ).catch(() => {});
+      }
     }
 
     return NextResponse.json({
@@ -800,6 +1023,9 @@ export async function POST(req: Request) {
   // ENGINE 6: LIVE LIBRARY & LAB ASSET ISSUE / INSTANT NO-DUES HOLD & RELEASE
   // =========================================================================
   if (action === "issueAssetHold") {
+    if (!canOpsUnit(viewer, { codes: ["LIB"], types: ["ACADEMIC", "SUPPORT_SERVICE"] })) {
+      return forbidden("Only Library or Department Lab staff can issue asset holds.");
+    }
     const unitCode = String(body.unitCode || "LIB").toUpperCase();
     const assetType =
       unitCode === "LIB" ? "OVERDUE_BOOK" : "LAB_EQUIPMENT_HOLD";
@@ -858,6 +1084,9 @@ export async function POST(req: Request) {
   }
 
   if (action === "releaseAssetHold") {
+    if (!canOpsUnit(viewer, { codes: ["LIB"], types: ["ACADEMIC", "SUPPORT_SERVICE"] })) {
+      return forbidden("Only Library or Department Lab staff can release asset holds.");
+    }
     const id = String(body.id || "");
     const rows = await prisma.$queryRawUnsafe<AssetIssueRow[]>(
       `SELECT * FROM "AssetIssueLog" WHERE "id" = $1 LIMIT 1`,

@@ -1,12 +1,17 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getOpsViewer, unauthorized, forbidden } from "@/lib/ops-auth";
+import { getOpsViewer, canOpsUnit, unauthorized, forbidden } from "@/lib/ops-auth";
 import {
   ensureMasterTablesExist,
   getAllInstitutionCourses,
   getAllInstitutionSubjects,
   getAllRoomBlueprints,
 } from "@/lib/institution-registry";
+import {
+  analyzeSubjectModerationStats,
+  computeCumulativeTranscriptMetrics,
+  optimizeOrdinanceGraceMarks,
+} from "@/lib/algorithms/exam-moderation";
 
 export const dynamic = "force-dynamic";
 
@@ -596,7 +601,12 @@ export async function GET(req: Request) {
     };
   });
 
-  // Compute OBE CO-PO Summary per Subject
+  // Compute CoE Statistical Moderation & NBA Criterion 2.6 Threshold Attainment per Subject
+  const moderationDiagnostics = analyzeSubjectModerationStats(evaluations);
+  const modBySubj = new Map(
+    moderationDiagnostics.map((m) => [m.subjectCode, m])
+  );
+
   const obeSummaryMap = new Map<
     string,
     {
@@ -610,11 +620,18 @@ export async function GET(req: Request) {
       co2Avg: number;
       co3Avg: number;
       poLevelAvg: number;
+      passRatePct?: number;
+      stdDevMarks?: number;
+      borderlineFailCount?: number;
+      moderationAlert?: string;
+      moderationRecommendation?: string;
+      nbaThresholdPct?: number;
     }
   >();
 
   for (const ev of evaluations) {
     const key = ev.subjectCode;
+    const mod = modBySubj.get(key);
     const cur = obeSummaryMap.get(key) || {
       subjectCode: ev.subjectCode,
       subjectName: ev.subjectName,
@@ -625,7 +642,13 @@ export async function GET(req: Request) {
       co1Avg: 0,
       co2Avg: 0,
       co3Avg: 0,
-      poLevelAvg: 0,
+      poLevelAvg: mod?.nbaAttainmentLevel ?? 0,
+      passRatePct: mod?.passRatePct ?? 100,
+      stdDevMarks: mod?.stdDevMarks ?? 0,
+      borderlineFailCount: mod?.borderlineFailCount ?? 0,
+      moderationAlert: mod?.moderationAlert ?? "NORMAL_CURVE",
+      moderationRecommendation: mod?.moderationRecommendation ?? "",
+      nbaThresholdPct: mod?.nbaThresholdPct ?? 100,
     };
     const n = cur.scriptsEvaluated + 1;
     cur.avgTotalMarks = Number(
@@ -640,7 +663,7 @@ export async function GET(req: Request) {
     cur.co3Avg = Number(
       ((cur.co3Avg * cur.scriptsEvaluated + Number(ev.co3Pct)) / n).toFixed(1)
     );
-    cur.poLevelAvg = Number(
+    cur.poLevelAvg = mod?.nbaAttainmentLevel ?? Number(
       ((cur.poLevelAvg * cur.scriptsEvaluated + Number(ev.poAttainmentLevel)) / n).toFixed(2)
     );
     cur.scriptsEvaluated = n;
@@ -659,6 +682,7 @@ export async function GET(req: Request) {
         )
       : transcripts,
     obeSummary: Array.from(obeSummaryMap.values()),
+    moderationDiagnostics: viewer.isStudent ? [] : moderationDiagnostics,
     placementDrives,
     shortlists: rollNoFilter
       ? shortlists.filter(
@@ -688,6 +712,9 @@ export async function POST(req: Request) {
 
   // 1. Generate / Sync Anonymous Barcode Scripts from Sealed Exam Hall Bundle Challans
   if (action === "SYNC_BARCODES_FROM_CHALLAN") {
+    if (!canOpsUnit(viewer, { codes: ["EXAM", "REG"], types: ["ACADEMIC"] })) {
+      return forbidden("Only Examination Cell or Academic Evaluators can sync barcode bundles.");
+    }
     const challanNo = String(body.challanNo || "CHALLAN-COE-2026-101").trim();
     const courseCode = String(body.courseCode || "CSE").trim().toUpperCase();
     const semester = Number(body.semester || 1);
@@ -772,6 +799,9 @@ export async function POST(req: Request) {
 
   // 2. Save / Update Marks for a Barcode Script & Auto-Recalculate Student SGPA/CGPA
   if (action === "SAVE_SCRIPT_MARKS") {
+    if (!canOpsUnit(viewer, { codes: ["EXAM"], types: ["ACADEMIC"] })) {
+      return forbidden("Only Examination Cell or Faculty Evaluators can enter script marks.");
+    }
     const barcodeNo = String(body.barcodeNo || "").trim();
     const internalMarks = Math.min(30, Math.max(0, Number(body.internalMarks || 25)));
     const externalMarks = Math.min(70, Math.max(0, Number(body.externalMarks || 55)));
@@ -808,35 +838,33 @@ export async function POST(req: Request) {
       barcodeNo
     );
 
-    // Recalculate SGPA & CGPA for the student who owns this script
+    // Recalculate true Multi-Semester Credit-Weighted SGPA & Cumulative CGPA
     const rows = await prisma.$queryRawUnsafe<any[]>(
       `SELECT * FROM "ExamScriptEvaluation" WHERE "barcodeNo" = $1 LIMIT 1`,
       barcodeNo
     );
     if (rows[0]) {
       const rollNo = rows[0].rollNo;
-      const studentScripts = await prisma.$queryRawUnsafe<any[]>(
-        `SELECT * FROM "ExamScriptEvaluation" WHERE "rollNo" = $1`,
-        rollNo
-      );
-      let totalCredPts = 0;
-      let totalCreds = 0;
-      let backlogs = 0;
-      for (const sc of studentScripts) {
-        const cr = Number(sc.credits || 4);
-        totalCreds += cr;
-        totalCredPts += cr * Number(sc.gradePoints || 0);
-        if (sc.letterGrade === "F") backlogs++;
-      }
-      const sgpa =
-        totalCreds > 0 ? Number((totalCredPts / totalCreds).toFixed(2)) : 8.5;
-      const cgpa = Number(Math.min(10, sgpa).toFixed(2));
-      const resultStatus =
-        backlogs > 0
-          ? "PROMOTED_WITH_BACKLOG"
-          : cgpa >= 8.0
-          ? "PASS_FIRST_CLASS_DISTINCTION"
-          : "PASS_FIRST_CLASS";
+      const [studentScripts, existingProfile] = await Promise.all([
+        prisma.$queryRawUnsafe<any[]>(
+          `SELECT * FROM "ExamScriptEvaluation" WHERE "rollNo" = $1`,
+          rollNo
+        ),
+        prisma.studentProfile
+          .findUnique({ where: { rollNo }, select: { cgpa: true, activeBacklogs: true } })
+          .catch(() => null),
+      ]);
+
+      const calc = computeCumulativeTranscriptMetrics({
+        semester: Number(rows[0].semester || 1),
+        priorCgpa: existingProfile?.cgpa ?? null,
+        priorBacklogs: existingProfile?.activeBacklogs ?? null,
+        currentScripts: studentScripts.map((sc) => ({
+          credits: Number(sc.credits || 4),
+          gradePoints: Number(sc.gradePoints || 0),
+          letterGrade: String(sc.letterGrade || "B"),
+        })),
+      });
 
       await prisma.$executeRawUnsafe(
         `INSERT INTO "StudentSemesterTranscript" ("id", "transcriptNo", "rollNo", "studentName", "courseCode", "semester", "sgpa", "cgpa", "creditsEarned", "activeBacklogs", "abcAccountId", "resultStatus", "publishedStatus", "updatedAt")
@@ -844,6 +872,7 @@ export async function POST(req: Request) {
          ON CONFLICT ("transcriptNo") DO UPDATE SET
            "sgpa" = EXCLUDED."sgpa",
            "cgpa" = EXCLUDED."cgpa",
+           "creditsEarned" = EXCLUDED."creditsEarned",
            "activeBacklogs" = EXCLUDED."activeBacklogs",
            "resultStatus" = EXCLUDED."resultStatus",
            "updatedAt" = CURRENT_TIMESTAMP`,
@@ -853,26 +882,120 @@ export async function POST(req: Request) {
         rows[0].studentName,
         rows[0].courseCode,
         Number(rows[0].semester || 1),
-        sgpa,
-        cgpa,
-        Math.max(22, totalCreds),
-        backlogs,
+        calc.sgpa,
+        calc.cgpa,
+        calc.creditsEarned,
+        calc.activeBacklogs,
         `ABC-9921-4401-${rollNo.slice(-4)}`,
-        resultStatus
+        calc.resultStatus
       );
 
-      // Sync live CGPA & backlogs onto the student's profile so the Placement
-      // & Proctor hubs read the same numbers.
       await prisma.studentProfile
         .updateMany({
           where: { rollNo },
-          data: { cgpa, activeBacklogs: backlogs },
+          data: { cgpa: calc.cgpa, activeBacklogs: calc.activeBacklogs },
         })
         .catch(() => {});
     }
 
     return NextResponse.json({
-      message: `Updated ${barcodeNo}: ${totalMarks}/100 (${letterGrade}, ${gradePoints} GP) & recalculated live SGPA/CGPA.`,
+      message: `Updated ${barcodeNo}: ${totalMarks}/100 (${letterGrade}, ${gradePoints} GP) & recalculated credit-weighted SGPA/CGPA.`,
+    });
+  }
+
+  // 2b. CoE Examination Ordinance §12.4 Moderation & Borderline Grace-Marks Pass
+  if (action === "RUN_ORDINANCE_MODERATION") {
+    if (!canOpsUnit(viewer, { codes: ["EXAM", "REG"] })) {
+      return forbidden("Only Controller of Examinations (EXAM) or Registrar can execute Ordinance Moderation.");
+    }
+    const allScripts = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT * FROM "ExamScriptEvaluation"`
+    );
+    const patches = optimizeOrdinanceGraceMarks(allScripts, Number(body.maxGraceBudget || 5));
+
+    const affectedRolls = new Set<string>();
+    for (const p of patches) {
+      const poAttainmentLevel = Number(((p.newGradePoints / 10) * 3).toFixed(2));
+      await prisma.$executeRawUnsafe(
+        `UPDATE "ExamScriptEvaluation"
+         SET "externalMarks" = $1,
+             "totalMarks" = $2,
+             "letterGrade" = $3,
+             "gradePoints" = $4,
+             "poAttainmentLevel" = $5,
+             "status" = $6,
+             "updatedAt" = CURRENT_TIMESTAMP
+         WHERE "barcodeNo" = $7`,
+        p.newExternal,
+        p.newTotal,
+        p.newLetterGrade,
+        p.newGradePoints,
+        poAttainmentLevel,
+        `GRACE_APPLIED (+${p.graceAdded})`,
+        p.barcodeNo
+      );
+      affectedRolls.add(p.rollNo);
+    }
+
+    for (const rollNo of affectedRolls) {
+      const [stuScripts, existingProfile] = await Promise.all([
+        prisma.$queryRawUnsafe<any[]>(
+          `SELECT * FROM "ExamScriptEvaluation" WHERE "rollNo" = $1`,
+          rollNo
+        ),
+        prisma.studentProfile
+          .findUnique({ where: { rollNo }, select: { cgpa: true, activeBacklogs: true } })
+          .catch(() => null),
+      ]);
+      if (!stuScripts[0]) continue;
+      const calc = computeCumulativeTranscriptMetrics({
+        semester: Number(stuScripts[0].semester || 1),
+        priorCgpa: existingProfile?.cgpa ?? null,
+        priorBacklogs: existingProfile?.activeBacklogs ?? null,
+        currentScripts: stuScripts.map((sc) => ({
+          credits: Number(sc.credits || 4),
+          gradePoints: Number(sc.gradePoints || 0),
+          letterGrade: String(sc.letterGrade || "B"),
+        })),
+      });
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "StudentSemesterTranscript" ("id", "transcriptNo", "rollNo", "studentName", "courseCode", "semester", "sgpa", "cgpa", "creditsEarned", "activeBacklogs", "abcAccountId", "resultStatus", "publishedStatus", "updatedAt")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'PUBLISHED', CURRENT_TIMESTAMP)
+         ON CONFLICT ("transcriptNo") DO UPDATE SET
+           "sgpa" = EXCLUDED."sgpa",
+           "cgpa" = EXCLUDED."cgpa",
+           "creditsEarned" = EXCLUDED."creditsEarned",
+           "activeBacklogs" = EXCLUDED."activeBacklogs",
+           "resultStatus" = EXCLUDED."resultStatus",
+           "updatedAt" = CURRENT_TIMESTAMP`,
+        `tr-${rollNo.toLowerCase()}`,
+        `TR-CGU-2026-${rollNo.slice(-4)}`,
+        rollNo,
+        stuScripts[0].studentName,
+        stuScripts[0].courseCode,
+        Number(stuScripts[0].semester || 1),
+        calc.sgpa,
+        calc.cgpa,
+        calc.creditsEarned,
+        calc.activeBacklogs,
+        `ABC-9921-4401-${rollNo.slice(-4)}`,
+        calc.resultStatus
+      );
+      await prisma.studentProfile
+        .updateMany({
+          where: { rollNo },
+          data: { cgpa: calc.cgpa, activeBacklogs: calc.activeBacklogs },
+        })
+        .catch(() => {});
+    }
+
+    return NextResponse.json({
+      patchesApplied: patches.length,
+      patches,
+      message:
+        patches.length > 0
+          ? `CoE Ordinance §12.4 Moderation applied to ${patches.length} borderline script(s) across ${affectedRolls.size} student(s); transcripts recalculated.`
+          : `Audited ${allScripts.length} evaluated scripts — 0 unmoderated borderline (35–39 or division-edge) scripts pending grace.`,
     });
   }
 
@@ -881,6 +1004,9 @@ export async function POST(req: Request) {
     action === "CREATE_PLACEMENT_DRIVE_AND_SHORTLIST" ||
     action === "RUN_AUTO_SHORTLIST"
   ) {
+    if (!canOpsUnit(viewer, { codes: ["TNP", "EXAM", "REG"], types: ["ACADEMIC"] })) {
+      return forbidden("Only Training & Placement (TNP), Registrar, or Academic Heads can publish placement shortlists.");
+    }
     let driveCode = String(body.driveCode || "").trim().toUpperCase();
     let companyName = String(body.companyName || "Microsoft India R&D").trim();
     let roleTitle = String(body.roleTitle || "Software Engineer (SDE-1)").trim();
@@ -1009,6 +1135,31 @@ export async function POST(req: Request) {
       shortlistedCount,
       driveCode
     );
+
+    // Keep PlacementDrive (Operations & Student Portal) synced so there is zero split-brain!
+    const existingMainDrive = await prisma.placementDrive
+      .findFirst({ where: { companyName, roleTitle } })
+      .catch(() => null);
+    if (!existingMainDrive) {
+      await prisma.placementDrive
+        .create({
+          data: {
+            companyName,
+            roleTitle,
+            packageCtc: `${packageLpa} LPA`,
+            driveDate,
+            venueRoom,
+            minCgpa,
+            maxBacklogs,
+            minAttendance: minAttendancePct,
+            eligibleBranches: allowedBranches,
+            eligibleSemester: 5,
+            status: "OPEN",
+            appliedRollNos: [],
+          },
+        })
+        .catch(() => {});
+    }
 
     return NextResponse.json({
       message: `Auto-Shortlisted ${shortlistedCount} eligible students for ${companyName} (${driveCode}) based on live CGPA, Attendance & No-Dues records.`,

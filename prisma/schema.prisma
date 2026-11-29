@@ -122,6 +122,11 @@ model Unit {
   // Department-to-department requests
   unitRequestsSent     UnitRequest[] @relation("UnitRequestsSent")
   unitRequestsReceived UnitRequest[] @relation("UnitRequestsReceived")
+
+  // Phase 12 — Paperless Green-Sheet Official File Routing & Workrooms
+  officialFilesOriginated OfficialFile[]     @relation("UnitOfficialFilesOriginated")
+  officialFileSteps       OfficialFileStep[] @relation("UnitOfficialFileSteps")
+  workroomChannels        WorkroomChannel[]  @relation("UnitWorkroomChannels")
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +207,11 @@ model User {
 
   // Department-to-department requests
   unitRequestsRaised         UnitRequest[]         @relation("UnitRequestsRaised")
+
+  // Phase 12 — Persistent Live Inbox, Official Files & Workrooms
+  inAppNotifications         InAppNotification[]   @relation("UserInAppNotifications")
+  officialFilesRaised        OfficialFile[]        @relation("UserOfficialFilesRaised")
+  workroomMessages           WorkroomMessage[]     @relation("UserWorkroomMessages")
 }
 
 // ---------------------------------------------------------------------------
@@ -1839,4 +1849,229 @@ model AssetIssueLog {
   status      String   @default("HOLD_ACTIVE")
   issuedBy    String
   createdAt   DateTime @default(now())
+}
+
+// ===========================================================================
+// Phase 12 — Employee Daily Experience Suite:
+// 1. InAppNotification: Real persistent inbox & live Pusher bell across ALL modules
+// 2. OfficialFile + OfficialFileStep: Digital Green-Sheet multi-department file movement & e-sign
+// 3. WorkroomChannel + WorkroomMessage: In-app department & cross-unit chat (no WhatsApp juggling)
+// 4. CounterToken: Digital office window queue / appointment tokens for students & clerks
+// 5. ClassroomCheckInCode: 60-second live OTP classroom roll-call auto-synced to AttendanceSummary
+// 6. AutopilotRule + AutopilotLog: Scheduled daily repetitive task automation engine
+// ===========================================================================
+
+model InAppNotification {
+  id         String   @id @default(cuid())
+  userId     String
+  kind       String   @default("SYSTEM") // NOTICE | REQUEST | UNIT_REQUEST | DECISION | FILE | CHAT | CLEARANCE | AUTOPILOT
+  title      String
+  body       String
+  href       String   @default("/dashboard/my-work")
+  actorName  String?
+  unitCode   String?
+  isRead     Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  user User @relation("UserInAppNotifications", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead, createdAt])
+}
+
+model OfficialFile {
+  id               String   @id @default(cuid())
+  fileNo           String   @unique // e.g. "FILE-CGU-2026-0018"
+  title            String
+  category         String   @default("BUDGET_APPROVAL") // BUDGET_APPROVAL | EVENT_PROPOSAL | LAB_PROCUREMENT | ACADEMIC_MEMO | EXAM_REMUNERATION
+  subject          String
+  noteBody         String   // Official green-sheet note content
+  amountInr        Float?   // Optional financial sanction amount
+  originUnitId     String
+  raisedById       String
+  raisedByName     String
+  priority         String   @default("NORMAL") // NORMAL | URGENT
+  status           String   @default("IN_REVIEW") // IN_REVIEW | APPROVED | RETURNED | REJECTED
+  dofpTier         String   @default("DEPARTMENTAL_SANCTION")
+  autoRoutedReason String?
+  currentStepOrder Int      @default(1)
+  qrVerifyCode     String   @unique
+  finalSanctionNo  String?
+  completedAt      DateTime?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  originUnit Unit               @relation("UnitOfficialFilesOriginated", fields: [originUnitId], references: [id])
+  raisedBy   User               @relation("UserOfficialFilesRaised", fields: [raisedById], references: [id])
+  steps      OfficialFileStep[]
+
+  @@index([status, updatedAt])
+  @@index([originUnitId])
+}
+
+model OfficialFileStep {
+  id          String    @id @default(cuid())
+  fileId      String
+  stepOrder   Int       // 1, 2, 3, 4...
+  unitId      String
+  deskLabel   String    // e.g. "HoD Endorsement", "Finance Sanction (ACCT)", "Registrar Final Sign-Off"
+  status      String    @default("WAITING") // PENDING (active desk) | WAITING (future desk) | APPROVED | RETURNED | REJECTED
+  actedByName String?
+  remarks     String?
+  signatureStamp String? // e.g. "E-SIGNED · Mrs. A. Verma · ACCT · 28 Nov 2026"
+  actedAt     DateTime?
+  dueAt       DateTime?
+
+  file OfficialFile @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  unit Unit         @relation("UnitOfficialFileSteps", fields: [unitId], references: [id])
+
+  @@unique([fileId, stepOrder])
+  @@index([unitId, status])
+}
+
+model WorkroomChannel {
+  id          String   @id @default(cuid())
+  slug        String   @unique // e.g. "campus-coord", "exam-control", "accounts-desk"
+  name        String
+  description String
+  unitId      String?  // null = cross-department channel; non-null = unit workroom
+  badge       String   @default("CROSS-DEPT")
+  createdAt   DateTime @default(now())
+
+  unit     Unit?             @relation("UnitWorkroomChannels", fields: [unitId], references: [id], onDelete: SetNull)
+  messages WorkroomMessage[]
+}
+
+model WorkroomMessage {
+  id               String   @id @default(cuid())
+  channelId        String
+  authorId         String
+  authorName       String
+  authorRoleTitle  String?
+  unitCode         String?
+  body             String
+  mentionedUnitCode String? // e.g. "EXAM", "ACCT"
+  linkedRef        String?  // e.g. "REQ-2026-000042", "FILE-CGU-2026-0001"
+  convertedTaskRef String?  // set when turned into a formal UnitRequest in 1 click
+  isPinned         Boolean  @default(false)
+  createdAt        DateTime @default(now())
+
+  channel WorkroomChannel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  author  User            @relation("UserWorkroomMessages", fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([channelId, createdAt])
+}
+
+model CounterToken {
+  id            String    @id @default(cuid())
+  tokenNo       String    @unique // e.g. "ACCT-T04"
+  unitCode      String    // "ACCT" | "REG" | "EXAM" | "LIB" | "HOSTB"
+  unitName      String
+  studentId     String
+  rollNo        String
+  studentName   String
+  branchCode    String    @default("CSE")
+  purpose       String    // e.g. "Original Document Verification", "Challan Deposit"
+  slotWindow        String    @default("11:00 AM - 11:30 AM")
+  priorityLane      String    @default("REGULAR") // EXAM_EMERGENCY | MEDICAL | OUTSTATION | REGULAR
+  serviceCategory   String    @default("DOCUMENT_ATTESTATION")
+  estimatedWaitMins Int       @default(5)
+  status            String    @default("WAITING") // WAITING | SERVING | COMPLETED | SKIPPED
+  deskCounter   String    @default("Window 1")
+  handledByName String?
+  calledAt      DateTime?
+  completedAt   DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([unitCode, status, createdAt])
+  @@index([rollNo])
+}
+
+model ClassroomCheckInCode {
+  id                  String   @id @default(cuid())
+  classroomId         String
+  otpCode             String   // 4-digit live code e.g. "4829"
+  lectureDate         String
+  topicCovered        String
+  expiresAt           DateTime
+  isActive            Boolean  @default(true)
+  checkedInStudentIds String[] @default([])
+  createdByName       String
+  createdAt           DateTime @default(now())
+
+  @@index([classroomId, isActive])
+}
+
+model AutopilotRule {
+  id            String   @id @default(cuid())
+  code          String   @unique // "MORNING_BRIEF" | "RECTA_ATTENDANCE_SCAN" | "DEADLINE_SLA_CHASER" | "AUTO_ADMIT_UNLOCK"
+  name          String
+  description   String
+  scheduleCron  String   // e.g. "Daily · 09:00 AM"
+  ownerUnitCode String   @default("ALL")
+  isEnabled     Boolean  @default(true)
+  lastRunAt     DateTime?
+  lastSummary   String?
+  totalRuns     Int      @default(0)
+  createdAt     DateTime @default(now())
+
+  logs AutopilotLog[]
+}
+
+model AutopilotLog {
+  id            String   @id @default(cuid())
+  ruleId        String
+  triggeredBy   String   // "Cron Scheduler" or employee name
+  itemsAffected Int      @default(0)
+  summary       String
+  createdAt     DateTime @default(now())
+
+  rule AutopilotRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+
+  @@index([ruleId, createdAt])
+}
+
+// ===========================================================================
+// Phase 13 — Advanced Institutional Intelligence, Leave Delegation & EWS Radar
+// ===========================================================================
+
+model StaffLeaveDelegation {
+  id                    String   @id @default(cuid())
+  userId                String
+  staffName             String
+  unitId                String?
+  unitCode              String   @default("CSE")
+  delegateUserId        String?
+  delegateName          String
+  fromDate              String   // YYYY-MM-DD
+  toDate                String   // YYYY-MM-DD
+  reason                String   @default("Official Conference / Duty Leave")
+  autoDelegateFiles     Boolean  @default(true)
+  autoSubstituteClasses Boolean  @default(true)
+  isActive              Boolean  @default(true)
+  createdAt             DateTime @default(now())
+
+  @@index([userId, isActive])
+  @@index([delegateUserId, isActive])
+  @@index([unitId, isActive])
+}
+
+model StudentRiskIntervention {
+  id                String   @id @default(cuid())
+  rollNo            String   @unique
+  studentName       String
+  branchCode        String
+  semester          Int      @default(1)
+  riskScore         Int      @default(0) // 0..100 composite EWS risk index
+  riskBand          String   @default("MODERATE_WATCH") // CRITICAL_INTERVENTION | CONDONATION_WATCH | MODERATE_WATCH | HEALTHY
+  riskFactors       String[] @default([])
+  recommendedAction String
+  ownerUnitCode     String   @default("ACADEMIC")
+  assignedToName    String?
+  status            String   @default("OPEN") // OPEN | COUNSELING_SCHEDULED | RESOLVED
+  resolutionNote    String?
+  updatedAt         DateTime @updatedAt
+  createdAt         DateTime @default(now())
+
+  @@index([riskBand, status])
+  @@index([branchCode, semester])
 }

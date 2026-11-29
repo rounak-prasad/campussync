@@ -1706,12 +1706,20 @@ export function UniversityOperationsHub() {
 
                 <div className="divide-y border-t pt-3">
                   {certificates.map((cert) => (
-                    <div key={cert.id} className="space-y-1 py-2.5 text-xs">
-                      <div className="flex items-center justify-between">
+                    <div key={cert.id} className="space-y-1.5 py-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="font-mono font-bold text-indigo-600">
                           {cert.certNo}
                         </span>
-                        <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                        <span
+                          className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                            cert.status === "ISSUED"
+                              ? "bg-emerald-100 text-emerald-800"
+                              : cert.status === "REJECTED"
+                              ? "bg-rose-100 text-rose-800"
+                              : "bg-amber-100 text-amber-900"
+                          }`}
+                        >
                           {cert.status}
                         </span>
                       </div>
@@ -1721,9 +1729,72 @@ export function UniversityOperationsHub() {
                       <div className="text-[11px] text-muted-foreground">
                         {cert.purpose}
                       </div>
-                      <div className="font-mono text-[10px] text-emerald-700">
-                        QR Verify: {cert.verifyCode}
-                      </div>
+                      {cert.status === "PENDING" ? (
+                        <div className="flex items-center gap-2 pt-1">
+                          <Button
+                            size="sm"
+                            disabled={busyKey === cert.id}
+                            onClick={async () => {
+                              setBusyKey(cert.id);
+                              try {
+                                const r = await fetch("/api/operations/overview", {
+                                  method: "POST",
+                                  headers: { "Content-Type": "application/json" },
+                                  body: JSON.stringify({
+                                    action: "decideCertificate",
+                                    id: cert.id,
+                                    decision: "ISSUED",
+                                  }),
+                                });
+                                const d = await r.json().catch(() => ({}));
+                                if (!r.ok) {
+                                  alert(d.error || "Forbidden");
+                                  return;
+                                }
+                                showToast(`Signed & released ${cert.certNo}!`);
+                                await fetchOverview();
+                              } finally {
+                                setBusyKey(null);
+                              }
+                            }}
+                            className="h-7 bg-emerald-600 text-[11px] font-bold text-white hover:bg-emerald-700"
+                          >
+                            ✓ Registrar Sign &amp; Release
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busyKey === cert.id}
+                            onClick={async () => {
+                              setBusyKey(cert.id);
+                              try {
+                                const r = await fetch("/api/operations/overview", {
+                                  method: "POST",
+                                  headers: { "Content-Type": "application/json" },
+                                  body: JSON.stringify({
+                                    action: "decideCertificate",
+                                    id: cert.id,
+                                    decision: "REJECTED",
+                                  }),
+                                });
+                                if (r.ok) {
+                                  showToast(`Declined ${cert.certNo}`);
+                                  await fetchOverview();
+                                }
+                              } finally {
+                                setBusyKey(null);
+                              }
+                            }}
+                            className="h-7 text-[11px]"
+                          >
+                            Decline
+                          </Button>
+                        </div>
+                      ) : (
+                        <div className="font-mono text-[10px] text-emerald-700">
+                          QR Verify: {cert.verifyCode}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>

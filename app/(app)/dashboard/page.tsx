@@ -1,13 +1,19 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import {
   AlertTriangle,
   Building2,
   CheckCircle2,
   Eye,
+  FileSignature,
+  ListChecks,
   Mail,
   MapPin,
+  MessageSquare,
   Phone,
+  Sparkles,
 } from "lucide-react";
+import { Button } from "@/components/ui/button";
 
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
@@ -247,6 +253,39 @@ export default async function DashboardPage() {
 
   return (
     <div className="space-y-6">
+      {/* Daily Workspace Quick-Launch Banner */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border bg-gradient-to-r from-indigo-950 via-slate-900 to-emerald-950 p-5 text-white shadow-sm">
+        <div className="space-y-1">
+          <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-emerald-300">
+            <Sparkles className="h-3.5 w-3.5" />
+            All-In-One Employee Workspace
+          </div>
+          <h2 className="text-lg font-bold">
+            Clear approvals, e-sign Green-Sheet files, and coordinate with colleagues in 1 click
+          </h2>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button asChild size="sm" className="bg-emerald-500 font-bold text-slate-950 hover:bg-emerald-400">
+            <Link href="/dashboard/my-work">
+              <ListChecks className="mr-1.5 h-4 w-4" />
+              Open Morning Desk
+            </Link>
+          </Button>
+          <Button asChild size="sm" variant="secondary" className="font-semibold">
+            <Link href="/dashboard/files">
+              <FileSignature className="mr-1.5 h-4 w-4" />
+              Green-Sheet Files
+            </Link>
+          </Button>
+          <Button asChild size="sm" variant="secondary" className="font-semibold">
+            <Link href="/dashboard/chat">
+              <MessageSquare className="mr-1.5 h-4 w-4" />
+              Workrooms &amp; Queue
+            </Link>
+          </Button>
+        </div>
+      </div>
+
       {/* My units */}
       <div className={multiUnit ? "grid gap-4 sm:grid-cols-2" : ""}>
         {memberships.map((m) => {

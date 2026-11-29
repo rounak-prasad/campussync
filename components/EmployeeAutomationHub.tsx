@@ -153,13 +153,42 @@ interface ExamRequisitionSummary {
 
 export function EmployeeAutomationHub() {
   const [activeTab, setActiveTab] = useState<
+    | "AUTOPILOT"
     | "INVIGILATION"
     | "SUBSTITUTE"
     | "CHALLAN"
     | "DOSSIER"
     | "FEE_UTR"
     | "ASSETS"
-  >("INVIGILATION");
+    | "EWS_RADAR"
+    | "WORKLOAD_AUDIT"
+  >("AUTOPILOT");
+
+  const [autopilotRules, setAutopilotRules] = useState<
+    {
+      id: string;
+      code: string;
+      name: string;
+      description: string;
+      scheduleCron: string;
+      ownerUnitCode: string;
+      isEnabled: boolean;
+      lastRunAt: string | null;
+      lastSummary: string | null;
+      totalRuns: number;
+    }[]
+  >([]);
+  const [autopilotLogs, setAutopilotLogs] = useState<
+    {
+      id: string;
+      ruleCode: string;
+      ruleName: string;
+      triggeredBy: string;
+      itemsAffected: number;
+      summary: string;
+      createdAt: string;
+    }[]
+  >([]);
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -189,6 +218,55 @@ export function EmployeeAutomationHub() {
   const [examRequisitions, setExamRequisitions] = useState<
     ExamRequisitionSummary[]
   >([]);
+  const [rankedSubs, setRankedSubs] = useState<
+    {
+      facultyName: string;
+      department: string;
+      totalScore: number;
+      domainScore: number;
+      workloadHeadroomScore: number;
+      equityScore: number;
+      restScore: number;
+      weeklyHours: number;
+      ugcCapHours: number;
+      pastSubstitutions: number;
+      rationale: string;
+    }[]
+  >([]);
+  const [ewsRadar, setEwsRadar] = useState<
+    {
+      rollNo: string;
+      studentName: string;
+      branchCode: string;
+      semester: number;
+      attendancePct: number;
+      cgpa: number;
+      activeBacklogs: number;
+      riskScore: number;
+      riskBand: string;
+      riskFactors: string[];
+      recommendedAction: string;
+      ownerUnitCode: string;
+      assignedToName: string;
+      interventionStatus: string;
+      resolutionNote: string | null;
+    }[]
+  >([]);
+  const [workloadAudit, setWorkloadAudit] = useState<{
+    totalSlots: number;
+    clashFreeIntegrityPct: number;
+    facultyClashes: { dayOfWeek: string; timeSlot: string; facultyName: string; cohorts: string[] }[];
+    roomClashes: { dayOfWeek: string; timeSlot: string; roomNo: string; cohorts: string[] }[];
+    facultyWorkloads: {
+      facultyName: string;
+      designationTier: string;
+      ugcNormHours: number;
+      assignedHours: number;
+      assignedSlots: number;
+      utilizationPct: number;
+      status: string;
+    }[];
+  } | null>(null);
 
   // Engine 1 State: Swap selector
   const [swapTargetByDuty, setSwapTargetByDuty] = useState<
@@ -240,7 +318,15 @@ export function EmployeeAutomationHub() {
   const fetchAutomationData = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch("/api/operations/employee-automation");
+      const [res, autoRes] = await Promise.all([
+        fetch("/api/operations/employee-automation"),
+        fetch("/api/autopilot"),
+      ]);
+      if (autoRes.ok) {
+        const autoData = await autoRes.json();
+        setAutopilotRules(autoData.rules || []);
+        setAutopilotLogs(autoData.logs || []);
+      }
       if (!res.ok) throw new Error("Failed to load employee automation hub");
       const data = await res.json();
       setCourses(data.courses || []);
@@ -254,6 +340,8 @@ export function EmployeeAutomationHub() {
       setAssetLogs(data.assetLogs || []);
       const reqs: ExamRequisitionSummary[] = data.examRequisitions || [];
       setExamRequisitions(reqs);
+      setEwsRadar(data.ewsRadar || []);
+      setWorkloadAudit(data.workloadAudit || null);
       if (reqs.length > 0 && !selectedReqId) {
         setSelectedReqId(reqs[0].id);
       }
@@ -407,10 +495,15 @@ export function EmployeeAutomationHub() {
         </div>
       </div>
 
-      {/* 6-Tab Navigation Bar */}
+      {/* 7-Tab Navigation Bar */}
       <div className="flex flex-wrap gap-2 border-b pb-3">
         {(
           [
+            {
+              id: "AUTOPILOT",
+              label: "⚡ Daily Scheduled Autopilot",
+              icon: Sparkles,
+            },
             {
               id: "INVIGILATION",
               label: "1. Auto-Invigilation Duty & Swap",
@@ -441,6 +534,16 @@ export function EmployeeAutomationHub() {
               label: "6. Library & Lab Instant Hold / Release",
               icon: BookOpen,
             },
+            {
+              id: "EWS_RADAR",
+              label: "7. Student EWS Risk Radar",
+              icon: AlertTriangle,
+            },
+            {
+              id: "WORKLOAD_AUDIT",
+              label: "8. UGC Workload & Clash Audit",
+              icon: ShieldCheck,
+            },
           ] as const
         ).map((tab) => {
           const Icon = tab.icon;
@@ -462,6 +565,173 @@ export function EmployeeAutomationHub() {
           );
         })}
       </div>
+
+      {/* =================================================================== */}
+      {/* ENGINE 0: DAILY SCHEDULED AUTOPILOT RULES & LIVE EXECUTION LOG      */}
+      {/* =================================================================== */}
+      {activeTab === "AUTOPILOT" && (
+        <div className="space-y-5">
+          <Card className="border-amber-300 bg-amber-50/40 dark:border-amber-900 dark:bg-amber-950/20">
+            <CardContent className="flex flex-wrap items-center justify-between gap-4 p-4">
+              <div>
+                <h3 className="text-base font-bold">
+                  CampusSync Daily Autopilot — Background Repetitive Task Runner
+                </h3>
+                <p className="text-xs text-muted-foreground">
+                  Runs automatically via <code>scheduler.py</code> / Vercel Cron (<code>/api/cron/run?task=all</code>) or in 1 click below — delivering 9 AM Morning Desk briefs, flagging &lt;75% attendance, chasing unacknowledged notices, and auto-unlocking cleared Hall Tickets.
+                </p>
+              </div>
+              <Button
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const res = await fetch("/api/autopilot", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ action: "runAutopilot" }),
+                    });
+                    if (res.ok) {
+                      showToast("Executed all enabled Daily Autopilot rules & updated live logs!");
+                      await fetchAutomationData();
+                    }
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="bg-amber-500 font-bold text-slate-950 hover:bg-amber-400"
+              >
+                <Sparkles className="mr-1.5 h-4 w-4" />
+                ▶ Run All Daily Autopilot Sweeps Now
+              </Button>
+            </CardContent>
+          </Card>
+
+          <div className="grid gap-4 md:grid-cols-2">
+            {autopilotRules.map((rule) => (
+              <Card key={rule.id} className="border-indigo-200/70 dark:border-indigo-900/50">
+                <CardContent className="space-y-3 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          {rule.scheduleCron}
+                        </Badge>
+                        <Badge className="bg-indigo-600 text-[10px] text-white">
+                          {rule.ownerUnitCode}
+                        </Badge>
+                        <Badge
+                          className={
+                            rule.isEnabled
+                              ? "bg-emerald-600 text-[10px] text-white"
+                              : "bg-slate-400 text-[10px] text-white"
+                          }
+                        >
+                          {rule.isEnabled ? "ACTIVE" : "PAUSED"}
+                        </Badge>
+                      </div>
+                      <h4 className="mt-1.5 text-sm font-bold">{rule.name}</h4>
+                    </div>
+                  </div>
+                  <p className="text-xs text-muted-foreground">{rule.description}</p>
+                  {rule.lastSummary && (
+                    <div className="rounded-lg bg-muted/50 p-2 text-[11px]">
+                      <strong>Last Run ({rule.totalRuns}x):</strong> {rule.lastSummary}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between pt-1">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await fetch("/api/autopilot", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                              action: "toggleRule",
+                              id: rule.id,
+                              isEnabled: !rule.isEnabled,
+                            }),
+                          });
+                          await fetchAutomationData();
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="h-7 text-xs"
+                    >
+                      {rule.isEnabled ? "Pause Schedule" : "Enable Schedule"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const res = await fetch("/api/autopilot", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                              action: "runAutopilot",
+                              ruleCode: rule.code,
+                            }),
+                          });
+                          if (res.ok) {
+                            showToast(`Executed ${rule.name}!`);
+                            await fetchAutomationData();
+                          }
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="h-7 bg-indigo-600 text-xs text-white hover:bg-indigo-700"
+                    >
+                      Run Rule Now
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
+            ))}
+          </div>
+
+          {autopilotLogs.length > 0 && (
+            <Card>
+              <CardHeader className="border-b py-3">
+                <CardTitle className="text-sm">
+                  Recent Autopilot Execution Audit Trail
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="p-0 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b bg-muted/40 text-[11px] uppercase text-muted-foreground">
+                      <th className="p-2.5">Rule</th>
+                      <th className="p-2.5">Triggered By</th>
+                      <th className="p-2.5">Summary</th>
+                      <th className="p-2.5">Timestamp</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y">
+                    {autopilotLogs.map((l) => (
+                      <tr key={l.id}>
+                        <td className="p-2.5 font-semibold">{l.ruleName}</td>
+                        <td className="p-2.5">{l.triggeredBy}</td>
+                        <td className="p-2.5 text-muted-foreground">{l.summary}</td>
+                        <td className="p-2.5 whitespace-nowrap text-[11px] text-muted-foreground">
+                          {new Date(l.createdAt).toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </CardContent>
+            </Card>
+          )}
+        </div>
+      )}
 
       {/* =================================================================== */}
       {/* ENGINE 1: 1-CLICK AUTO-INVIGILATION DUTY ALLOCATOR & PEER SWAP      */}
@@ -698,19 +968,110 @@ export function EmployeeAutomationHub() {
                     onChange={(e) => setLeaveReason(e.target.value)}
                   />
                 </div>
-                <Button
-                  type="submit"
-                  disabled={busy}
-                  className="w-full bg-indigo-600 font-bold text-white hover:bg-indigo-700"
-                >
-                  <Sparkles className="mr-1.5 h-4 w-4" />
-                  Auto-Match Free Colleague &amp; Assign
-                </Button>
+                <div className="space-y-2 pt-1">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        const res = await fetch(
+                          "/api/operations/employee-automation",
+                          {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                              action: "rankSubstituteCandidates",
+                              absentFacultyName: absentFaculty,
+                              leaveDate,
+                              dayOfWeek: leaveDay,
+                              timeSlot: leaveSlot,
+                              leaveReason,
+                            }),
+                          }
+                        );
+                        const d = await res.json().catch(() => ({}));
+                        if (res.ok) {
+                          setRankedSubs(d.candidates || []);
+                          showToast(
+                            `Ranked ${(d.candidates || []).length} clash-free colleagues via 5-Factor TOPSIS!`
+                          );
+                        }
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="w-full text-xs font-bold"
+                  >
+                    🔍 Rank Top-5 Candidates (TOPSIS Score)
+                  </Button>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    className="w-full bg-indigo-600 font-bold text-white hover:bg-indigo-700"
+                  >
+                    <Sparkles className="mr-1.5 h-4 w-4" />
+                    Auto-Match Best Colleague &amp; Assign
+                  </Button>
+                </div>
               </form>
             </CardContent>
           </Card>
 
           <Card className="overflow-x-auto lg:col-span-2">
+            {rankedSubs.length > 0 && (
+              <div className="border-b bg-indigo-50/50 p-4 dark:bg-indigo-950/20">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-xs font-bold text-indigo-950 dark:text-indigo-200">
+                    TOPSIS 5-Factor Substitute Suitability Ranking (Excludes Teaching, Invigilation &amp; Leave)
+                  </span>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {rankedSubs.map((cand, idx) => (
+                    <div
+                      key={cand.facultyName}
+                      className="flex items-center justify-between gap-2 rounded-lg border bg-background p-2.5 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-bold">
+                          <Badge className="bg-indigo-600 text-[10px] text-white">
+                            #{idx + 1} · {cand.totalScore}/100
+                          </Badge>
+                          <span className="truncate">{cand.facultyName}</span>
+                        </div>
+                        <div className="mt-1 text-[10px] text-muted-foreground">
+                          Domain {cand.domainScore}/35 · UGC Headroom{" "}
+                          {cand.workloadHeadroomScore}/25 · Equity{" "}
+                          {cand.equityScore}/20 · Rest {cand.restScore}/20
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        disabled={busy}
+                        onClick={() =>
+                          postAction(
+                            {
+                              action: "autoMatchSubstitute",
+                              absentFacultyName: absentFaculty,
+                              leaveDate,
+                              dayOfWeek: leaveDay,
+                              timeSlot: leaveSlot,
+                              leaveReason,
+                              chosenFacultyName: cand.facultyName,
+                            },
+                            `Assigned ${cand.facultyName} (TOPSIS ${cand.totalScore}/100)!`
+                          )
+                        }
+                        className="h-7 shrink-0 bg-emerald-600 text-[11px] font-bold text-white hover:bg-emerald-700"
+                      >
+                        Assign
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             <CardHeader className="border-b py-3">
               <CardTitle className="text-base">
                 Active Faculty Leave &amp; Auto-Matched Substitute Lectures (
@@ -1438,6 +1799,240 @@ export function EmployeeAutomationHub() {
                             No-Dues Synced
                           </span>
                         )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* ENGINE 7: PREDICTIVE MULTI-SIGNAL STUDENT EWS RISK RADAR            */}
+      {/* =================================================================== */}
+      {activeTab === "EWS_RADAR" && (
+        <Card className="overflow-x-auto">
+          <CardHeader className="border-b">
+            <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-base">
+              <div>
+                <span>Predictive Multi-Signal Student Early-Warning System (EWS)</span>
+                <p className="mt-0.5 text-xs font-normal text-muted-foreground">
+                  Synthesizes Attendance (&lt;75% / &lt;65% condonation), Active Backlogs, CGPA, Fee Arrears &amp; Library Holds into a composite 0–100 Risk Index for proactive Proctor intervention.
+                </p>
+              </div>
+              <Badge className="bg-rose-600 text-white">
+                {
+                  ewsRadar.filter(
+                    (s) =>
+                      s.riskBand === "CRITICAL_INTERVENTION" ||
+                      s.riskBand === "CONDONATION_WATCH"
+                  ).length
+                }{" "}
+                Flagged At-Risk
+              </Badge>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="p-0">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b bg-muted/50 text-[11px] uppercase text-muted-foreground">
+                  <th className="p-3">Student &amp; Cohort</th>
+                  <th className="p-3">EWS Risk Index</th>
+                  <th className="p-3">Compounding Risk Signals</th>
+                  <th className="p-3">Recommended Intervention</th>
+                  <th className="p-3">1-Click Proctor Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y">
+                {ewsRadar.map((stu) => (
+                  <tr key={stu.rollNo} className="hover:bg-accent/20">
+                    <td className="p-3">
+                      <div className="font-bold">{stu.studentName}</div>
+                      <div className="font-mono text-[11px] text-muted-foreground">
+                        {stu.rollNo} · {stu.branchCode} Sem {stu.semester} · Att{" "}
+                        {stu.attendancePct}% · CGPA {Number(stu.cgpa).toFixed(2)}
+                      </div>
+                    </td>
+                    <td className="p-3">
+                      <Badge
+                        className={
+                          stu.riskBand === "CRITICAL_INTERVENTION"
+                            ? "bg-rose-600 text-white"
+                            : stu.riskBand === "CONDONATION_WATCH"
+                            ? "bg-amber-500 text-slate-950"
+                            : stu.riskBand === "MODERATE_WATCH"
+                            ? "bg-indigo-600 text-white"
+                            : "bg-emerald-600 text-white"
+                        }
+                      >
+                        {stu.riskScore}/100 · {stu.riskBand.replace(/_/g, " ")}
+                      </Badge>
+                      {stu.interventionStatus !== "OPEN" && (
+                        <div className="mt-1 text-[10px] font-semibold text-emerald-600">
+                          ✓ {stu.interventionStatus.replace(/_/g, " ")}
+                        </div>
+                      )}
+                    </td>
+                    <td className="p-3">
+                      {stu.riskFactors.length === 0 ? (
+                        <span className="text-emerald-600 font-semibold">
+                          All indicators healthy
+                        </span>
+                      ) : (
+                        <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                          {stu.riskFactors.map((f, i) => (
+                            <li key={i}>{f}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </td>
+                    <td className="p-3 max-w-xs">
+                      <div className="font-medium">{stu.recommendedAction}</div>
+                      <div className="text-[10px] text-muted-foreground">
+                        Owner: {stu.assignedToName} ({stu.ownerUnitCode})
+                      </div>
+                    </td>
+                    <td className="p-3">
+                      {stu.riskScore >= 15 && (
+                        <Button
+                          size="sm"
+                          disabled={busy}
+                          onClick={() =>
+                            postAction(
+                              {
+                                action: "logEwsIntervention",
+                                rollNo: stu.rollNo,
+                                studentName: stu.studentName,
+                                branchCode: stu.branchCode,
+                                semester: stu.semester,
+                                riskScore: stu.riskScore,
+                                riskBand: stu.riskBand,
+                                riskFactors: stu.riskFactors,
+                                recommendedAction: stu.recommendedAction,
+                                status: "COUNSELING_SCHEDULED",
+                              },
+                              `Logged Proctor Counseling & Remedial Plan for ${stu.studentName} (${stu.rollNo})!`
+                            )
+                          }
+                          className="h-8 bg-indigo-600 text-xs font-bold text-white hover:bg-indigo-700"
+                        >
+                          Log Counseling Plan
+                        </Button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* =================================================================== */}
+      {/* ENGINE 8: UGC FACULTY WORKLOAD NORM & CAMPUS CLASH VERIFIER         */}
+      {/* =================================================================== */}
+      {activeTab === "WORKLOAD_AUDIT" && workloadAudit && (
+        <div className="space-y-4">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">
+                Campus Timetable Clash Integrity
+              </div>
+              <div className="mt-1 text-2xl font-extrabold text-emerald-600">
+                {workloadAudit.clashFreeIntegrityPct}%
+              </div>
+              <div className="text-[11px] text-muted-foreground">
+                {workloadAudit.facultyClashes.length} Teacher Clashes ·{" "}
+                {workloadAudit.roomClashes.length} Room Clashes across{" "}
+                {workloadAudit.totalSlots} slots
+              </div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">
+                UGC Workload Norms Monitored
+              </div>
+              <div className="mt-1 text-2xl font-extrabold text-indigo-600">
+                {workloadAudit.facultyWorkloads.length} Faculty
+              </div>
+              <div className="text-[11px] text-muted-foreground">
+                Prof/HoD &amp; Assoc: 14h/wk · Asst Prof: 16h/wk
+              </div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">
+                Overload Alerts (&gt;UGC Norm)
+              </div>
+              <div className="mt-1 text-2xl font-extrabold text-amber-600">
+                {
+                  workloadAudit.facultyWorkloads.filter(
+                    (f) => f.status === "OVERLOADED"
+                  ).length
+                }
+              </div>
+              <div className="text-[11px] text-muted-foreground">
+                Re-run CSP Generator in SmartSeat to rebalance
+              </div>
+            </Card>
+          </div>
+
+          <Card className="overflow-x-auto">
+            <CardHeader className="border-b py-3">
+              <CardTitle className="text-sm">
+                Faculty Direct Teaching Contact Hours vs. Statutory UGC Norms
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="p-0">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b bg-muted/50 text-[11px] uppercase text-muted-foreground">
+                    <th className="p-3">Faculty Member</th>
+                    <th className="p-3">UGC Designation Tier</th>
+                    <th className="p-3">Assigned Hours / Cap</th>
+                    <th className="p-3">Utilization</th>
+                    <th className="p-3">Compliance Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {workloadAudit.facultyWorkloads.map((fw) => (
+                    <tr key={fw.facultyName}>
+                      <td className="p-3 font-bold">{fw.facultyName}</td>
+                      <td className="p-3 font-mono text-[11px]">
+                        {fw.designationTier.replace(/_/g, " ")}
+                      </td>
+                      <td className="p-3 font-semibold">
+                        {fw.assignedHours}h / {fw.ugcNormHours}h ({fw.assignedSlots}{" "}
+                        slots)
+                      </td>
+                      <td className="p-3 w-48">
+                        <div className="h-2 w-full rounded-full bg-muted">
+                          <div
+                            className={`h-2 rounded-full ${
+                              fw.status === "OVERLOADED"
+                                ? "bg-rose-600"
+                                : fw.status === "OPTIMAL" || fw.status === "NEAR_CAP"
+                                ? "bg-emerald-600"
+                                : "bg-indigo-500"
+                            }`}
+                            style={{
+                              width: `${Math.min(100, fw.utilizationPct)}%`,
+                            }}
+                          />
+                        </div>
+                      </td>
+                      <td className="p-3">
+                        <Badge
+                          className={
+                            fw.status === "OVERLOADED"
+                              ? "bg-rose-600 text-white"
+                              : fw.status === "OPTIMAL" || fw.status === "NEAR_CAP"
+                              ? "bg-emerald-600 text-white"
+                              : "bg-slate-600 text-white"
+                          }
+                        >
+                          {fw.status} ({fw.utilizationPct}%)
+                        </Badge>
                       </td>
                     </tr>
                   ))}

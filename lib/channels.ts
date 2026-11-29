@@ -1,11 +1,12 @@
 import { prisma } from "@/lib/prisma";
 import { sendGenericEmail } from "@/lib/mailer";
+import { triggerPusher } from "@/lib/pusher-server";
+import { channels, events } from "@/lib/realtime";
 
 /**
- * Phase 7 §4c — the channel registry. lib/mailer.ts generalised: each channel
- * is an adapter that no-ops gracefully when its keys are absent (mirroring the
- * existing graceful-degradation pattern). Routing by importance lives in
- * lib/notify.ts; this file only knows how to deliver on each channel.
+ * Phase 7 §4c + Phase 12 — the channel registry. lib/mailer.ts generalised:
+ * IN_APP now persists to `InAppNotification` and pushes live over Pusher so
+ * employees see instant notifications across every module without polling.
  */
 
 export type Channel = "IN_APP" | "EMAIL" | "PUSH" | "SMS" | "WHATSAPP";
@@ -15,12 +16,17 @@ export interface Recipient {
   userId: string;
   email?: string | null;
   phone?: string | null;
+  phoneVerified?: boolean;
+  optedChannels?: string[];
 }
 
 export interface Message {
   title: string;
   body: string;
   url?: string;
+  kind?: string;
+  actorName?: string | null;
+  unitCode?: string | null;
 }
 
 export interface ChannelAdapter {
@@ -30,14 +36,38 @@ export interface ChannelAdapter {
   send(to: Recipient, msg: Message): Promise<void>;
 }
 
-// --- IN_APP: always available; the app surfaces it via the existing derived
-// notification feeds (the schema has no Notification model by design). --------
+// --- IN_APP: persisted in InAppNotification + broadcast via Pusher ------------
 const inApp: ChannelAdapter = {
   channel: "IN_APP",
   configured: () => true,
   async send(to, msg) {
-    // Derived/pull feed — nothing to push server-side; log for traceability.
-    console.log(`[channel:IN_APP] ${to.userId} ← ${msg.title}`);
+    const href = msg.url || "/dashboard/my-work";
+    const kind = msg.kind || "SYSTEM";
+    try {
+      const created = await prisma.inAppNotification.create({
+        data: {
+          userId: to.userId,
+          kind,
+          title: msg.title.slice(0, 200),
+          body: msg.body.slice(0, 600),
+          href,
+          actorName: msg.actorName ?? null,
+          unitCode: msg.unitCode ?? null,
+        },
+      });
+      await triggerPusher(channels.user(to.userId), events.userNotification, {
+        id: created.id,
+        kind: created.kind,
+        title: created.title,
+        message: created.body,
+        href: created.href,
+        unitCode: created.unitCode,
+        isRead: false,
+        createdAt: created.createdAt.toISOString(),
+      }).catch(() => {});
+    } catch (err) {
+      console.warn(`[channel:IN_APP] fallback log (${to.userId}): ${msg.title}`, err);
+    }
   },
 };
 
@@ -121,14 +151,19 @@ export async function sendOtpSms(phone: string, body: string): Promise<boolean> 
   return true;
 }
 
-/** Resolve a user's deliverable phone: present, verified, and opted into `channel`. */
-async function deliverablePhone(userId: string, channel: Channel): Promise<string | null> {
+/** Resolve a user's deliverable phone using preloaded Recipient fields when available. */
+async function deliverablePhone(to: Recipient, channel: Channel): Promise<string | null> {
+  if (to.phone !== undefined && to.phoneVerified !== undefined && to.optedChannels) {
+    if (!to.phone || !to.phoneVerified) return null;
+    if (!to.optedChannels.includes(channel)) return null;
+    return to.phone;
+  }
   const u = await prisma.user.findUnique({
-    where: { id: userId },
+    where: { id: to.userId },
     select: { phone: true, phoneVerified: true, notificationPreference: { select: { channels: true } } },
   });
-  if (!u?.phone || !u.phoneVerified) return null; // must be verified
-  if (!u.notificationPreference?.channels.includes(channel)) return null; // explicit opt-in
+  if (!u?.phone || !u.phoneVerified) return null;
+  if (!u.notificationPreference?.channels.includes(channel)) return null;
   return u.phone;
 }
 
@@ -137,7 +172,7 @@ const sms: ChannelAdapter = {
   configured: () => Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_FROM),
   async send(to, msg) {
     if (!this.configured()) return;
-    const phone = await deliverablePhone(to.userId, "SMS");
+    const phone = await deliverablePhone(to, "SMS");
     if (!phone) return; // unverified, no phone, or not opted in → no-op
     const p = new URLSearchParams();
     p.set("From", process.env.TWILIO_FROM!);
@@ -159,7 +194,7 @@ const whatsapp: ChannelAdapter = {
     ),
   async send(to, msg) {
     if (!this.configured()) return;
-    const phone = await deliverablePhone(to.userId, "WHATSAPP");
+    const phone = await deliverablePhone(to, "WHATSAPP");
     if (!phone) return;
     const p = new URLSearchParams();
     p.set("From", `whatsapp:${process.env.TWILIO_WHATSAPP_FROM!}`);

@@ -31,7 +31,10 @@ export async function notify(
   importance: Importance = "ROUTINE"
 ): Promise<{ delivered: Channel[] }> {
   const [user, pref] = await Promise.all([
-    prisma.user.findUnique({ where: { id: userId }, select: { email: true } }),
+    prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true, phone: true, phoneVerified: true },
+    }),
     prisma.notificationPreference.findUnique({ where: { userId } }),
   ]);
   if (!user) return { delivered: [] };
@@ -51,7 +54,13 @@ export async function notify(
     candidates = candidates.filter((c) => !LOUD_CHANNELS.includes(c));
   }
 
-  const recipient = { userId, email: user.email, phone: null };
+  const recipient = {
+    userId,
+    email: user.email,
+    phone: user.phone,
+    phoneVerified: user.phoneVerified,
+    optedChannels: pref?.channels ?? [],
+  };
   const delivered: Channel[] = [];
   for (const c of candidates) {
     const adapter = CHANNELS[c];

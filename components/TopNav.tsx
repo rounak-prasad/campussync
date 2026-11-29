@@ -47,6 +47,7 @@ import { initials, roleLabel, roleHome } from "@/lib/utils";
 import type { MembershipInfo, NotificationItem, GlobalRole } from "@/types";
 
 export interface TopNavUser {
+  id?: string;
   name: string;
   email: string;
   role: GlobalRole;
@@ -219,33 +220,33 @@ export function TopNav({
                   <div className="my-1 h-px bg-border" />
                   {[
                     {
-                      href: "/dashboard/institution",
-                      label: "Registrar: Master Institution Setup",
+                      href: "/dashboard/my-work",
+                      label: "Morning Desk: My 1-Click Action Queue",
+                      icon: Sparkles,
+                      color: "text-emerald-600",
+                    },
+                    {
+                      href: "/dashboard/files",
+                      label: "Paperless Office: Green-Sheet File E-Sign",
                       icon: Building2,
                       color: "text-indigo-600",
+                    },
+                    {
+                      href: "/dashboard/chat",
+                      label: "Department Workrooms & Desk Queue",
+                      icon: UserCheck,
+                      color: "text-sky-600",
                     },
                     {
                       href: "/dashboard/smartseat",
                       label: "COE & HOD: SmartSeat & ChronoGrid",
                       icon: LayoutGrid,
-                      color: "text-sky-600",
-                    },
-                    {
-                      href: "/dashboard/automation",
-                      label: "Staff: 6 Employee Task Automations",
-                      icon: Sparkles,
                       color: "text-amber-600",
                     },
                     {
                       href: "/dashboard/results-placement",
                       label: "COE & T&P: Results, OBE & Placements",
                       icon: Award,
-                      color: "text-emerald-600",
-                    },
-                    {
-                      href: "/student",
-                      label: "Student Portal: Seat Pass & Grade Card",
-                      icon: UserCheck,
                       color: "text-purple-600",
                     },
                   ].map((item) => {
@@ -272,6 +273,7 @@ export function TopNav({
         )}
 
         <NotificationBell
+          userId={user.id}
           role={user.role}
           unitIds={user.memberships.map((m) => m.unitId)}
           initialNotifications={initialNotifications}

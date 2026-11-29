@@ -4,6 +4,7 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { getUserMemberships } from "@/lib/units";
 import { can } from "@/lib/permissions";
+import { ensureWorkspaceTables } from "@/lib/workspace-bootstrap";
 import { TopNav } from "@/components/TopNav";
 import { Sidebar } from "@/components/Sidebar";
 import type { GlobalRole, NotificationItem } from "@/types";
@@ -17,20 +18,41 @@ function readinessLabel(status: string): string {
 }
 
 async function buildNotifications(
+  userId: string,
   role: GlobalRole,
   unitIds: string[]
 ): Promise<NotificationItem[]> {
+  const storedRows = await prisma.inAppNotification
+    .findMany({
+      where: { userId },
+      orderBy: { createdAt: "desc" },
+      take: 20,
+    })
+    .catch(() => []);
+
+  const persisted: NotificationItem[] = storedRows.map((r) => ({
+    id: r.id,
+    kind: r.kind,
+    title: r.title,
+    message: r.body,
+    href: r.href,
+    unitCode: r.unitCode,
+    isRead: r.isRead,
+    createdAt: r.createdAt.toISOString(),
+  }));
+
+  let derived: NotificationItem[] = [];
   if (role === "SUPER_ADMIN" || role === "LEADERSHIP") {
     const acks = await prisma.noticeAcknowledgment.findMany({
       orderBy: { updatedAt: "desc" },
-      take: 10,
+      take: 8,
       include: {
         unit: { select: { name: true } },
         notice: { select: { title: true } },
       },
     });
-    return acks.map((a) => ({
-      id: a.id,
+    derived = acks.map((a) => ({
+      id: `ack-${a.id}`,
       kind: "readiness-updated",
       title: `${a.unit.name} · ${readinessLabel(a.readinessStatus)}`,
       message: `${a.unit.name} marked ${readinessLabel(
@@ -40,22 +62,20 @@ async function buildNotifications(
         role === "SUPER_ADMIN" ? `/admin/notices/${a.noticeId}` : "/dashboard",
       createdAt: a.updatedAt.toISOString(),
     }));
-  }
-
-  if (role === "STAFF" && unitIds.length > 0) {
+  } else if (role === "STAFF" && unitIds.length > 0) {
     const targets = await prisma.noticeTarget.findMany({
       where: { unitId: { in: unitIds }, notice: { status: "ACTIVE" } },
       include: { notice: { select: { title: true, createdAt: true } } },
       orderBy: { notice: { createdAt: "desc" } },
-      take: 10,
+      take: 8,
     });
     const seen = new Set<string>();
-    return targets
+    derived = targets
       .filter((t) =>
         seen.has(t.noticeId) ? false : (seen.add(t.noticeId), true)
       )
       .map((t) => ({
-        id: t.noticeId,
+        id: `nt-${t.noticeId}`,
         kind: "new-notice",
         title: `New notice: ${t.notice.title}`,
         message: `"${t.notice.title}" requires your unit's action`,
@@ -64,7 +84,9 @@ async function buildNotifications(
       }));
   }
 
-  return [];
+  return [...persisted, ...derived]
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 25);
 }
 
 export default async function AppLayout({
@@ -76,8 +98,10 @@ export default async function AppLayout({
   if (!session?.user) redirect("/login");
   if (session.user.role === "STUDENT") redirect("/student");
 
+  await ensureWorkspaceTables();
   const memberships = await getUserMemberships(session.user.id);
   const notifications = await buildNotifications(
+    session.user.id,
     session.user.role,
     memberships.map((m) => m.unitId)
   );
@@ -108,6 +132,7 @@ export default async function AppLayout({
     <div suppressHydrationWarning className="flex min-h-screen flex-col">
       <TopNav
         user={{
+          id: session.user.id,
           name: session.user.name ?? "User",
           email: session.user.email ?? "",
           role: session.user.role,

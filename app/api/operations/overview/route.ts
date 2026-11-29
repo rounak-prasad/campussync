@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getOpsViewer, unauthorized, forbidden } from "@/lib/ops-auth";
+import { getOpsViewer, canOpsUnit, unauthorized, forbidden } from "@/lib/ops-auth";
 import { prisma } from "@/lib/prisma";
 import { getUserMemberships } from "@/lib/units";
 import { generateTicketNo, logRequestEvent } from "@/lib/requests";
@@ -755,6 +755,25 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Clearance record not found" }, { status: 404 });
     }
 
+    // Enforce department-level RBAC per clearance column (Oversight always allowed)
+    if (!viewer.isOversight) {
+      if (body.accountsStatus !== undefined && !canOpsUnit(viewer, { codes: ["ACCT"] })) {
+        return forbidden("Only Accounts & Finance (ACCT) can update fee clearance.");
+      }
+      if (body.libraryStatus !== undefined && !canOpsUnit(viewer, { codes: ["LIB"] })) {
+        return forbidden("Only Library (LIB) can update library clearance.");
+      }
+      if (body.hostelStatus !== undefined && !canOpsUnit(viewer, { codes: ["HOSTB", "HOSTG"], types: ["SUPPORT_SERVICE"] })) {
+        return forbidden("Only Hostel Wardens can update hostel clearance.");
+      }
+      if (body.labStatus !== undefined && !canOpsUnit(viewer, { types: ["ACADEMIC"] })) {
+        return forbidden("Only Academic Department / Lab staff can update lab clearance.");
+      }
+      if (body.proctorStatus !== undefined && !canOpsUnit(viewer, { types: ["ACADEMIC"], codes: ["EXAM", "REG"] })) {
+        return forbidden("Only Faculty Proctors, HoDs, or Exam Cell can update proctor status.");
+      }
+    }
+
     const updatedFields = {
       accountsStatus: body.accountsStatus ?? existing.accountsStatus,
       accountsNote:
@@ -820,6 +839,17 @@ export async function POST(req: Request) {
     ];
     if (!allowedFields.includes(departmentField)) {
       return NextResponse.json({ error: "Invalid department field" }, { status: 400 });
+    }
+
+    const fieldUnitCheck: Record<string, boolean> = {
+      accountsStatus: canOpsUnit(viewer, { codes: ["ACCT"] }),
+      libraryStatus: canOpsUnit(viewer, { codes: ["LIB"] }),
+      hostelStatus: canOpsUnit(viewer, { codes: ["HOSTB", "HOSTG"], types: ["SUPPORT_SERVICE"] }),
+      labStatus: canOpsUnit(viewer, { types: ["ACADEMIC"] }),
+      proctorStatus: canOpsUnit(viewer, { types: ["ACADEMIC"], codes: ["EXAM", "REG"] }),
+    };
+    if (!fieldUnitCheck[departmentField]) {
+      return forbidden("You can only bulk-clear dues belonging to your own department.");
     }
 
     const branchCode = body.branchCode && body.branchCode !== "ALL" ? String(body.branchCode) : undefined;
@@ -982,6 +1012,16 @@ export async function POST(req: Request) {
     const decision = body.decision === "REJECTED" ? "REJECTED" : "APPROVED";
     const note = String(body.note || "").trim();
 
+    if (stage === "BOTH" && !viewer.isOversight) {
+      return forbidden("Dual Proctor + Warden override requires Leadership or Super Admin authority.");
+    }
+    if (stage === "PROCTOR" && !canOpsUnit(viewer, { types: ["ACADEMIC"], codes: ["REG"] })) {
+      return forbidden("Only Faculty Proctors or Academic Heads can sign the Proctor stage.");
+    }
+    if (stage === "WARDEN" && !canOpsUnit(viewer, { codes: ["HOSTB", "HOSTG"], types: ["SUPPORT_SERVICE"] })) {
+      return forbidden("Only Hostel Wardens can sign the Warden stage.");
+    }
+
     const current = await prisma.gatePassRequest.findUnique({ where: { id } });
     if (!current) {
       return NextResponse.json({ error: "Gate-pass not found" }, { status: 404 });
@@ -1031,20 +1071,26 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Room number is required" }, { status: 400 });
     }
 
-    const existingConflict = await prisma.roomAllocation.findFirst({
-      where: {
-        roomNo,
-        date,
-        timeSlot,
-      },
-    });
+    const [existingConflict, examConflict] = await Promise.all([
+      prisma.roomAllocation.findFirst({
+        where: { roomNo, date, timeSlot },
+      }),
+      prisma.examRoomRequisition
+        .findFirst({
+          where: { roomNo, examDate: date, timeSlot },
+        })
+        .catch(() => null),
+    ]);
 
-    if (existingConflict && !body.allowOverride) {
+    if ((existingConflict || examConflict) && !body.allowOverride) {
+      const reason = examConflict
+        ? `SmartSeat Exam Conflict! ${roomNo} is requisitioned under ${examConflict.pnrNo} (${examConflict.eventTitle}) on ${date} (${timeSlot}).`
+        : `Room Conflict Detected! ${roomNo} is already booked on ${date} (${timeSlot}) by ${existingConflict!.unitCode} for "${existingConflict!.title}".`;
       return NextResponse.json(
         {
           conflict: true,
-          error: `Room Conflict Detected! ${roomNo} is already booked on ${date} (${timeSlot}) by ${existingConflict.unitCode} for "${existingConflict.title}".`,
-          existingAllocation: existingConflict,
+          error: reason,
+          existingAllocation: existingConflict ?? examConflict,
         },
         { status: 409 }
       );
@@ -1085,24 +1131,58 @@ export async function POST(req: Request) {
 
   // 8. Placement Drive: Create, Apply, or Export Shortlist to Airtable Studio
   if (action === "createPlacementDrive") {
+    if (!canOpsUnit(viewer, { codes: ["TNP", "REG"], types: ["ACADEMIC"] })) {
+      return forbidden("Only Training & Placement (TNP), Registrar, or Academic Heads can create placement drives.");
+    }
+    const companyName = String(body.companyName || "New Recruiting Partner").trim();
+    const roleTitle = String(body.roleTitle || "Software Development Engineer").trim();
+    const packageCtc = String(body.packageCtc || "8.0 LPA").trim();
+    const driveDate = String(body.driveDate || "2026-12-10").trim();
+    const venueRoom = String(body.venueRoom || "TNP Auditorium").trim();
+    const minCgpa = Number(body.minCgpa || 7.0);
+    const maxBacklogs = Number(body.maxBacklogs ?? 0);
+    const minAttendance = Number(body.minAttendance || 75);
+    const eligibleBranches = Array.isArray(body.eligibleBranches)
+      ? body.eligibleBranches
+      : ["CSE", "AIML", "ECE"];
+
     const created = await prisma.placementDrive.create({
       data: {
-        companyName: String(body.companyName || "New Recruiting Partner"),
-        roleTitle: String(body.roleTitle || "Software Development Engineer"),
-        packageCtc: String(body.packageCtc || "8.0 LPA"),
-        driveDate: String(body.driveDate || "2026-12-10"),
-        venueRoom: String(body.venueRoom || "TNP Auditorium"),
-        minCgpa: Number(body.minCgpa || 7.0),
-        maxBacklogs: Number(body.maxBacklogs ?? 0),
-        minAttendance: Number(body.minAttendance || 75),
-        eligibleBranches: Array.isArray(body.eligibleBranches)
-          ? body.eligibleBranches
-          : ["CSE", "AIML", "ECE"],
+        companyName,
+        roleTitle,
+        packageCtc,
+        driveDate,
+        venueRoom,
+        minCgpa,
+        maxBacklogs,
+        minAttendance,
+        eligibleBranches,
         eligibleSemester: Number(body.eligibleSemester || 5),
         status: "OPEN",
         appliedRollNos: [],
       },
     });
+
+    // Sync into PlacementDriveHub so Results & Placement Hub sees the same drive!
+    const parsedLpa = parseFloat(packageCtc.replace(/[^0-9.]/g, "")) || 8.0;
+    const driveCode = `TNP-2026-${companyName.replace(/[^A-Za-z0-9]/g, "").slice(0, 6).toUpperCase()}-${created.id.slice(-3).toUpperCase()}`;
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO "PlacementDriveHub" ("id", "driveCode", "companyName", "roleTitle", "packageLpa", "driveDate", "venueRoom", "minCgpa", "maxBacklogs", "minAttendancePct", "requireNoDuesClear", "eligibleCourses", "status")
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,true,$11,'OPEN_FOR_SHORTLIST')
+       ON CONFLICT ("driveCode") DO NOTHING`,
+      `tp-${created.id.slice(-8)}`,
+      driveCode,
+      companyName,
+      roleTitle,
+      parsedLpa,
+      driveDate,
+      venueRoom,
+      minCgpa,
+      maxBacklogs,
+      minAttendance,
+      eligibleBranches.join(",")
+    ).catch(() => {});
+
     return NextResponse.json({ drive: created }, { status: 201 });
   }
 
@@ -1216,17 +1296,33 @@ export async function POST(req: Request) {
     });
   }
 
-  // 9. Request or Issue Official Certificate (Bonafide, Internship NOC, Character, Migration)
+  // 9. Request or Issue Official Certificate (Smart Auto-Issue for cleared routine certs; Registrar Sign-off for Migration/Character or pending dues)
   if (action === "requestCertificate") {
     const rollNo = String(body.rollNo || "2301020001");
-    const certType = String(body.certType || "BONAFIDE");
+    const certType = String(body.certType || "BONAFIDE").toUpperCase();
     const purpose = String(
       body.purpose || "Internship / Scholarship / Bank Loan Verification"
     );
-    const sp = await prisma.studentProfile.findUnique({
-      where: { rollNo },
-      include: { user: true, branch: true },
-    });
+    const [sp, nd] = await Promise.all([
+      prisma.studentProfile.findUnique({
+        where: { rollNo },
+        include: { user: true, branch: true },
+      }),
+      prisma.noDuesClearance.findFirst({ where: { rollNo } }),
+    ]);
+
+    const allCleared =
+      !!nd &&
+      nd.accountsStatus === "CLEARED" &&
+      nd.libraryStatus === "CLEARED" &&
+      nd.hostelStatus === "CLEARED" &&
+      nd.labStatus === "CLEARED" &&
+      nd.proctorStatus === "CLEARED";
+
+    const isRoutineCert = certType === "BONAFIDE" || certType === "INTERNSHIP_NOC";
+    const canAutoIssue =
+      (!viewer.isStudent && canOpsUnit(viewer, { codes: ["REG", "EXAM"] })) ||
+      (isRoutineCert && allCleared);
 
     const seq = Math.floor(100 + Math.random() * 899);
     const certNo = `CGU/REG/${certType.slice(0, 3)}/2026/${seq}`;
@@ -1237,18 +1333,68 @@ export async function POST(req: Request) {
         certNo,
         studentId: sp?.userId || viewer.id,
         rollNo,
-        studentName: sp?.user.name || "Aarav Sharma",
-        branchCode: sp?.branch.code || "CSE",
-        semester: sp?.currentSemester || 5,
+        studentName: sp?.user.name || nd?.studentName || "Aarav Sharma",
+        branchCode: sp?.branch.code || nd?.branchCode || "CSE",
+        semester: sp?.currentSemester || nd?.semester || 5,
         certType,
         purpose,
-        status: "ISSUED",
-        approvedBy: "Registrar Office (Auto-Verified No-Dues)",
+        status: canAutoIssue ? "ISSUED" : "PENDING",
+        approvedBy: canAutoIssue
+          ? viewer.isStudent
+            ? "Registrar Autopilot (5/5 No-Dues Cleared)"
+            : `${actorName} (Registrar / Records)`
+          : null,
         verifyCode,
       },
     });
 
-    return NextResponse.json({ certificate: cert }, { status: 201 });
+    return NextResponse.json(
+      {
+        certificate: cert,
+        autoIssued: canAutoIssue,
+        reason: canAutoIssue
+          ? "Issued immediately via verified No-Dues clearance."
+          : "Queued for 1-click Registrar sign-off (Migration/Character certificate or pending dues).",
+      },
+      { status: 201 }
+    );
+  }
+
+  if (action === "decideCertificate") {
+    if (!canOpsUnit(viewer, { codes: ["REG", "EXAM"] })) {
+      return forbidden("Only Registrar (REG), Exam Cell (EXAM), or Leadership can release official certificates.");
+    }
+    const id = String(body.id || "");
+    const decision = body.decision === "REJECTED" ? "REJECTED" : "ISSUED";
+    const existing = await prisma.officialCertificate.findUnique({ where: { id } });
+    if (!existing) {
+      return NextResponse.json({ error: "Certificate request not found" }, { status: 404 });
+    }
+    const updated = await prisma.officialCertificate.update({
+      where: { id },
+      data: {
+        status: decision,
+        approvedBy: `${actorName} (${decision === "ISSUED" ? "Approved" : "Declined"})`,
+      },
+    });
+    if (existing.studentId) {
+      await notify(
+        existing.studentId,
+        {
+          title:
+            decision === "ISSUED"
+              ? `Official ${existing.certType} Certificate Issued (${existing.certNo})`
+              : `Certificate Request ${existing.certNo} Declined`,
+          body:
+            decision === "ISSUED"
+              ? `Your QR-verified ${existing.certType} certificate has been signed by ${actorName}. View & print on /student.`
+              : `Your ${existing.certType} request could not be issued. Please check your No-Dues status.`,
+          url: "/student",
+        },
+        "HIGH"
+      ).catch(() => {});
+    }
+    return NextResponse.json({ certificate: updated });
   }
 
   // 10. UGC e-Samadhaan Statutory Grievance / Anonymous Anti-Ragging & Ombudsperson Appeal

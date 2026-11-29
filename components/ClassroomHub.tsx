@@ -309,6 +309,17 @@ export function ClassroomHub({
   const [postRollCallToStream, setPostRollCallToStream] = useState(true);
   const [savingAttendance, setSavingAttendance] = useState(false);
   const [syncingRectaAirtable, setSyncingRectaAirtable] = useState(false);
+  const [activeOtpSession, setActiveOtpSession] = useState<{
+    id: string;
+    otpCode: string | null;
+    lectureDate: string;
+    topicCovered: string;
+    expiresAt: string;
+    checkedInCount: number;
+    alreadyCheckedIn: boolean;
+  } | null>(null);
+  const [studentOtpInput, setStudentOtpInput] = useState("");
+  const [otpBusy, setOtpBusy] = useState(false);
   const [activeDetail, setActiveDetail] = useState<ClassroomDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [canManageCurrent, setCanManageCurrent] = useState(false);
@@ -411,7 +422,14 @@ export function ClassroomHub({
   const fetchClassroomDetail = useCallback(async (classId: string) => {
     setDetailLoading(true);
     try {
-      const res = await fetch(`/api/classrooms/${classId}`);
+      const [res, otpRes] = await Promise.all([
+        fetch(`/api/classrooms/${classId}`),
+        fetch(`/api/classrooms/${classId}/checkin`),
+      ]);
+      if (otpRes.ok) {
+        const otpData = await otpRes.json();
+        setActiveOtpSession(otpData.activeCheckIn || null);
+      }
       if (!res.ok) throw new Error("Failed to load classroom");
       const data = await res.json();
       setActiveDetail(data.classroom);
@@ -1394,6 +1412,66 @@ export function ClassroomHub({
               {/* TAB 1: STREAM */}
               {activeTab === "STREAM" && (
                 <div className="space-y-6">
+                  {/* Student 60-Second Live OTP Attendance Banner */}
+                  {!canManageCurrent && activeOtpSession && (
+                    <Card className="border-emerald-400 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-950/30">
+                      <CardContent className="flex flex-wrap items-center justify-between gap-3 p-4">
+                        <div>
+                          <div className="text-xs font-bold uppercase text-emerald-700 dark:text-emerald-300">
+                            ⚡ Live Classroom Roll-Call Open ({activeOtpSession.topicCovered})
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            {activeOtpSession.alreadyCheckedIn
+                              ? "✓ Your attendance is marked PRESENT and synced to your University ERP record!"
+                              : "Enter the 4-digit OTP projected on your professor's classroom screen to mark yourself Present."}
+                          </p>
+                        </div>
+                        {!activeOtpSession.alreadyCheckedIn && (
+                          <div className="flex items-center gap-2">
+                            <Input
+                              maxLength={4}
+                              placeholder="4-digit OTP"
+                              value={studentOtpInput}
+                              onChange={(e) => setStudentOtpInput(e.target.value)}
+                              className="h-9 w-32 bg-background font-mono text-center font-bold tracking-widest"
+                            />
+                            <Button
+                              size="sm"
+                              disabled={otpBusy || studentOtpInput.trim().length < 4}
+                              onClick={async () => {
+                                if (!selectedClassId) return;
+                                setOtpBusy(true);
+                                try {
+                                  const r = await fetch(`/api/classrooms/${selectedClassId}/checkin`, {
+                                    method: "POST",
+                                    headers: { "Content-Type": "application/json" },
+                                    body: JSON.stringify({
+                                      action: "studentSubmitOtp",
+                                      otpCode: studentOtpInput.trim(),
+                                    }),
+                                  });
+                                  const d = await r.json().catch(() => ({}));
+                                  if (!r.ok) {
+                                    alert(d.error || "Invalid OTP");
+                                    return;
+                                  }
+                                  setStudentOtpInput("");
+                                  showToast("Marked PRESENT! Live attendance synced.");
+                                  await fetchClassroomDetail(selectedClassId);
+                                } finally {
+                                  setOtpBusy(false);
+                                }
+                              }}
+                              className="bg-emerald-600 font-bold text-white hover:bg-emerald-700"
+                            >
+                              Check In Present
+                            </Button>
+                          </div>
+                        )}
+                      </CardContent>
+                    </Card>
+                  )}
+
                   {/* Course Banner */}
                   <div
                     className={`rounded-2xl bg-gradient-to-r ${
@@ -2803,6 +2881,105 @@ export function ClassroomHub({
                       )}
                     </CardContent>
                   </Card>
+
+                  {canManageCurrent && (
+                    <Card className="border-emerald-300 bg-emerald-50/40 dark:border-emerald-900 dark:bg-emerald-950/20">
+                      <CardContent className="flex flex-wrap items-center justify-between gap-4 p-4">
+                        <div>
+                          <div className="text-sm font-bold text-emerald-950 dark:text-emerald-200">
+                            ⚡ 60-Second Projector OTP Check-In (Zero Roll-Call Time)
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            Display a live 4-digit code on the classroom projector. Students tap it on <code>/student/classroom</code> and auto-populate Present below!
+                          </p>
+                        </div>
+                        {activeOtpSession?.otpCode ? (
+                          <div className="flex flex-wrap items-center gap-3">
+                            <div className="rounded-xl border-2 border-emerald-600 bg-white px-4 py-1.5 text-center dark:bg-slate-900">
+                              <div className="text-[10px] font-bold uppercase text-muted-foreground">
+                                Projector OTP
+                              </div>
+                              <div className="font-mono text-2xl font-extrabold tracking-widest text-emerald-700 dark:text-emerald-400">
+                                {activeOtpSession.otpCode}
+                              </div>
+                            </div>
+                            <div className="text-xs font-semibold">
+                              {activeOtpSession.checkedInCount} checked in
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => selectedClassId && fetchClassroomDetail(selectedClassId)}
+                            >
+                              Refresh Count
+                            </Button>
+                            <Button
+                              size="sm"
+                              disabled={otpBusy}
+                              onClick={async () => {
+                                if (!selectedClassId) return;
+                                setOtpBusy(true);
+                                try {
+                                  const r = await fetch(`/api/classrooms/${selectedClassId}/checkin`, {
+                                    method: "POST",
+                                    headers: { "Content-Type": "application/json" },
+                                    body: JSON.stringify({ action: "closeOtpSession" }),
+                                  });
+                                  const d = await r.json().catch(() => ({}));
+                                  if (r.ok && Array.isArray(d.checkedInStudentIds)) {
+                                    const checkedSet = new Set<string>(d.checkedInStudentIds);
+                                    const next: Record<string, "PRESENT" | "ABSENT" | "LATE" | "MEDICAL"> = {};
+                                    activeDetail.enrollments
+                                      .filter((e) => e.role === "STUDENT")
+                                      .forEach((s) => {
+                                        next[s.user.id] = checkedSet.has(s.user.id) ? "PRESENT" : "ABSENT";
+                                      });
+                                    setRollCallMap(next);
+                                    setActiveOtpSession(null);
+                                    showToast(`Closed OTP window: ${checkedSet.size} Present, remaining pre-marked Absent.`);
+                                  }
+                                } finally {
+                                  setOtpBusy(false);
+                                }
+                              }}
+                              className="bg-emerald-600 text-white hover:bg-emerald-700"
+                            >
+                              Close OTP &amp; Fill Sheet
+                            </Button>
+                          </div>
+                        ) : (
+                          <Button
+                            size="sm"
+                            disabled={otpBusy}
+                            onClick={async () => {
+                              if (!selectedClassId) return;
+                              setOtpBusy(true);
+                              try {
+                                const r = await fetch(`/api/classrooms/${selectedClassId}/checkin`, {
+                                  method: "POST",
+                                  headers: { "Content-Type": "application/json" },
+                                  body: JSON.stringify({
+                                    action: "startOtpSession",
+                                    lectureDate,
+                                    topicCovered: lectureTopic,
+                                  }),
+                                });
+                                if (r.ok) {
+                                  showToast("Live 4-digit OTP generated! Show it to your class.");
+                                  await fetchClassroomDetail(selectedClassId);
+                                }
+                              } finally {
+                                setOtpBusy(false);
+                              }
+                            }}
+                            className="bg-emerald-600 font-bold text-white hover:bg-emerald-700"
+                          >
+                            Launch 4-Digit Class OTP
+                          </Button>
+                        )}
+                      </CardContent>
+                    </Card>
+                  )}
 
                   {canManageCurrent && (
                     <Card>

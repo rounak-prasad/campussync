@@ -34,18 +34,26 @@ INTERVAL = int(os.getenv("SCHEDULER_INTERVAL_SECONDS", "300"))
 
 
 def main() -> None:
-    print(f"[scheduler] polling {APP_URL}/api/cron/run every {INTERVAL}s")
+    task_mode = os.getenv("SCHEDULER_TASK", "all")
+    print(f"[scheduler] polling {APP_URL}/api/cron/run (task={task_mode}) every {INTERVAL}s")
     while True:
         try:
             resp = httpx.post(
                 f"{APP_URL}/api/cron/run",
-                json={"secret": SECRET},
-                timeout=30,
+                json={"secret": SECRET, "task": task_mode},
+                timeout=60,
             )
             if resp.status_code == 200:
                 data = resp.json()
+                summary = []
                 if data.get("published"):
-                    print(f"[scheduler] published {data['published']} scheduled notice(s)")
+                    summary.append(f"published={data['published']}")
+                if data.get("sla"):
+                    summary.append(f"sla={data['sla']}")
+                if data.get("autopilot"):
+                    summary.append(f"autopilot={data['autopilot']}")
+                if summary:
+                    print(f"[scheduler] tick ok: {', '.join(summary)}")
             else:
                 print(f"[scheduler] cron returned {resp.status_code}: {resp.text[:120]}")
         except Exception as exc:

@@ -28,6 +28,8 @@ const ADMIN_ACTIONS = new Set([
   "upsertUnit",
   "addStudent",
   "bulkImportStudents",
+  "deleteRoom",
+  "deleteSubject",
 ]);
 
 export async function GET() {

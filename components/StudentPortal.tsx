@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
   Filter,
   GraduationCap,
@@ -24,6 +25,7 @@ import {
   Scale,
   Printer,
   Send,
+  Ticket,
   X,
 } from "lucide-react";
 
@@ -304,8 +306,25 @@ export function StudentPortal({
     StudentCertificate[]
   >([]);
   const [serviceTab, setServiceTab] = React.useState<
-    "RAILWAY" | "ADMIT" | "RESULTS" | "PROCTOR" | "PLACEMENT" | "UGC"
+    "RAILWAY" | "ADMIT" | "RESULTS" | "PROCTOR" | "PLACEMENT" | "UGC" | "TOKEN"
   >("RAILWAY");
+  const [myQueueTokens, setMyQueueTokens] = React.useState<
+    {
+      id: string;
+      tokenNo: string;
+      unitCode: string;
+      unitName: string;
+      purpose: string;
+      slotWindow: string;
+      status: string;
+      deskCounter: string;
+    }[]
+  >([]);
+  const [tokUnit, setTokUnit] = React.useState("REG");
+  const [tokPurpose, setTokPurpose] = React.useState(
+    "Original Document Attestation / Scholarship Stamp"
+  );
+  const [tokSlot, setTokSlot] = React.useState("11:00 AM - 11:30 AM");
   const [stuTranscript, setStuTranscript] = React.useState<any | null>(null);
   const [stuEvaluations, setStuEvaluations] = React.useState<any[]>([]);
   const [stuTnpShortlists, setStuTnpShortlists] = React.useState<any[]>([]);
@@ -362,14 +381,21 @@ export function StudentPortal({
         setStuGroupTimetable(railData.groupTimetable || []);
         setStuSeatTicket(railData.studentSeatTicket || null);
       }
-      const evalRes = await fetch(
-        `/api/operations/evaluation-placement?rollNo=${encodeURIComponent(roll)}`
-      );
+      const [evalRes, tokRes] = await Promise.all([
+        fetch(
+          `/api/operations/evaluation-placement?rollNo=${encodeURIComponent(roll)}`
+        ),
+        fetch("/api/tokens"),
+      ]);
       if (evalRes.ok) {
         const evalData = await evalRes.json();
         setStuTranscript((evalData.transcripts || [])[0] || null);
         setStuEvaluations(evalData.evaluations || []);
         setStuTnpShortlists(evalData.shortlists || []);
+      }
+      if (tokRes.ok) {
+        const tokData = await tokRes.json();
+        setMyQueueTokens(tokData.tokens || []);
       }
     } catch (e) {
       console.error(e);
@@ -377,8 +403,9 @@ export function StudentPortal({
   }, [stuGroupNo]);
 
   React.useEffect(() => {
+    if (!isSignedInStudent) return;
     fetchStudentOperations(selectedRollNo);
-  }, [fetchStudentOperations, selectedRollNo, stuGroupNo]);
+  }, [fetchStudentOperations, isSignedInStudent, selectedRollNo, stuGroupNo]);
 
   const handleRequestClearanceReview = async () => {
     if (!myClearance) return;
@@ -483,10 +510,14 @@ export function StudentPortal({
         }),
       });
       if (res.ok) {
+        const d = await res.json().catch(() => ({}));
         toast({
-          title: "Official Certificate Issued!",
+          title: d.autoIssued
+            ? "Official Certificate Issued!"
+            : "Certificate Queued for Registrar Sign-Off",
           description:
-            "Your QR-verified digital certificate is ready below.",
+            d.reason ||
+            "Your certificate status is updated below.",
         });
         await fetchStudentOperations(myClearance.rollNo);
       }
@@ -534,6 +565,10 @@ export function StudentPortal({
   const [rulesError, setRulesError] = React.useState(false);
 
   React.useEffect(() => {
+    if (!isSignedInStudent) {
+      setRulesLoading(false);
+      return;
+    }
     let active = true;
     (async () => {
       try {
@@ -550,7 +585,7 @@ export function StudentPortal({
     return () => {
       active = false;
     };
-  }, []);
+  }, [isSignedInStudent]);
 
   // ----- Phase 6 §4.2/§4.3 Tier 2: your situation (AI, advisory) ------------
   const [situation, setSituation] = React.useState("");
@@ -721,6 +756,27 @@ export function StudentPortal({
       {/* ===================================================================== */}
       {/* PHASE 10: PERSONAL STUDENT UNIVERSITY SERVICES & EXAM SEAT HUB        */}
       {/* ===================================================================== */}
+      {!isSignedInStudent && !myClearance && (
+        <Card className="border-indigo-300 bg-gradient-to-r from-indigo-50/80 via-background to-emerald-50/50 dark:border-indigo-900 dark:from-indigo-950/30 dark:to-emerald-950/20">
+          <CardContent className="flex flex-wrap items-center justify-between gap-4 p-5">
+            <div className="space-y-1">
+              <div className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                Personal Student Self-Service Workspace
+              </div>
+              <h3 className="text-base font-bold sm:text-lg">
+                Sign in to access your SmartSeat Exam Pass, Official QR Hall Ticket, Grade Card, Gate-Pass &amp; Office Queue Token
+              </h3>
+              <p className="text-xs text-muted-foreground">
+                Public notices and live unit readiness are open below without signing in. Sign in with your campus student account (e.g. <code>s1@campus.edu</code>) for personal academic &amp; clearance services.
+              </p>
+            </div>
+            <Button asChild className="bg-indigo-600 font-bold text-white hover:bg-indigo-700">
+              <Link href="/login?callbackUrl=/student">Sign in as Student →</Link>
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+
       {myClearance && (
         <section className="space-y-4">
           {/* Student Profile Selector + Notification Settings */}
@@ -752,24 +808,26 @@ export function StudentPortal({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1.5 text-xs">
-                <span className="text-slate-400">Preview Roll No:</span>
-                <select
-                  value={selectedRollNo}
-                  onChange={(e) => setSelectedRollNo(e.target.value)}
-                  className="h-8 rounded border border-slate-700 bg-slate-900 px-2 text-xs text-white"
-                >
-                  {allStudentClearances.map((s) => (
-                    <option key={s.rollNo} value={s.rollNo}>
-                      {s.rollNo} — {s.studentName} (
-                      {s.admitCardStatus === "UNLOCKED"
-                        ? "Admit Ready"
-                        : "Dues/Recta Hold"}
-                      )
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {allStudentClearances.length > 1 && (
+                <div className="flex items-center gap-1.5 text-xs">
+                  <span className="text-slate-400">Preview Roll No:</span>
+                  <select
+                    value={selectedRollNo}
+                    onChange={(e) => setSelectedRollNo(e.target.value)}
+                    className="h-8 rounded border border-slate-700 bg-slate-900 px-2 text-xs text-white"
+                  >
+                    {allStudentClearances.map((s) => (
+                      <option key={s.rollNo} value={s.rollNo}>
+                        {s.rollNo} — {s.studentName} (
+                        {s.admitCardStatus === "UNLOCKED"
+                          ? "Admit Ready"
+                          : "Dues/Recta Hold"}
+                        )
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               {isSignedInStudent && (
                 <Button
                   size="sm"
@@ -784,38 +842,43 @@ export function StudentPortal({
             </div>
           </div>
 
-          {/* 4-Tab Student Self-Service Bar */}
+          {/* 7-Tab Student Self-Service Bar */}
           <div className="flex flex-wrap gap-2 border-b pb-2">
             {(
               [
                 {
                   id: "RAILWAY",
-                  label: `1. My Group (G${stuGroupNo}) ChronoGrid Timetable & SmartSeat`,
+                  label: `1. Timetable & SmartSeat (G${stuGroupNo})`,
                   icon: CalendarCheck,
                 },
                 {
                   id: "ADMIT",
-                  label: "2. My No-Dues & Official Hall Ticket",
+                  label: "2. No-Dues & Hall Ticket",
                   icon: ShieldCheck,
                 },
                 {
                   id: "RESULTS",
-                  label: "3. Semester Grade Card & ABC Credits",
+                  label: "3. Grade Card & ABC Credits",
                   icon: Award,
                 },
                 {
                   id: "PROCTOR",
-                  label: `2. My Proctor & Hostel Gate-Pass (${myGatePasses.length})`,
+                  label: `4. Proctor & Gate-Pass (${myGatePasses.length})`,
                   icon: QrCode,
                 },
                 {
                   id: "PLACEMENT",
-                  label: "3. Placement Drives & Official Certificates",
+                  label: "5. Placements & Certificates",
                   icon: Briefcase,
                 },
                 {
+                  id: "TOKEN",
+                  label: `6. Book Office Queue Token (${myQueueTokens.length})`,
+                  icon: Ticket,
+                },
+                {
                   id: "UGC",
-                  label: "4. UGC e-Samadhaan & Anonymous Anti-Ragging",
+                  label: "7. UGC e-Samadhaan & Anti-Ragging",
                   icon: Scale,
                 },
               ] as const
@@ -1373,9 +1436,19 @@ export function StudentPortal({
                           <span className="font-mono font-bold text-indigo-600">
                             {c.certNo} ({c.certType})
                           </span>
-                          <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                            QR VERIFIED: {c.verifyCode}
-                          </span>
+                          {c.status === "ISSUED" ? (
+                            <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                              ISSUED · QR: {c.verifyCode}
+                            </span>
+                          ) : c.status === "REJECTED" ? (
+                            <span className="rounded bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
+                              DECLINED
+                            </span>
+                          ) : (
+                            <span className="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                              PENDING REGISTRAR SIGN-OFF
+                            </span>
+                          )}
                         </div>
                         <div className="text-muted-foreground">{c.purpose}</div>
                       </div>
@@ -1386,7 +1459,143 @@ export function StudentPortal({
             </div>
           )}
 
-          {/* STUDENT SERVICE TAB 4: UGC E-SAMADHAAN & ANONYMOUS WHISTLEBLOWER */}
+          {/* STUDENT SERVICE TAB 6: DIGITAL OFFICE COUNTER QUEUE TOKEN */}
+          {serviceTab === "TOKEN" && (
+            <div className="grid gap-6 lg:grid-cols-2">
+              <Card>
+                <CardHeader className="border-b pb-3">
+                  <CardTitle className="text-base">
+                    Book Digital Office Window Token (Skip Physical Queues)
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="pt-4">
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!myClearance) return;
+                      setOpsBusy(true);
+                      try {
+                        const r = await fetch("/api/tokens", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            action: "bookToken",
+                            unitCode: tokUnit,
+                            purpose: tokPurpose,
+                            slotWindow: tokSlot,
+                            rollNo: myClearance.rollNo,
+                          }),
+                        });
+                        const d = await r.json().catch(() => ({}));
+                        if (r.ok && d.token) {
+                          toast({
+                            title: `Token ${d.token.tokenNo} Booked!`,
+                            description: `We will alert you when ${d.token.deskCounter} calls your token.`,
+                          });
+                          await fetchStudentOperations(myClearance.rollNo);
+                        }
+                      } finally {
+                        setOpsBusy(false);
+                      }
+                    }}
+                    className="space-y-3 text-xs"
+                  >
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <Label className="text-xs">Select Office Counter</Label>
+                        <select
+                          value={tokUnit}
+                          onChange={(e) => setTokUnit(e.target.value)}
+                          className="h-9 w-full rounded-md border bg-background px-2 text-xs font-semibold"
+                        >
+                          <option value="REG">Registrar / Certificates (REG)</option>
+                          <option value="ACCT">Accounts &amp; Finance (ACCT)</option>
+                          <option value="EXAM">Examination Cell (EXAM)</option>
+                          <option value="LIB">Central Library (LIB)</option>
+                          <option value="HOSTB">Hostel Office (HOSTB)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <Label className="text-xs">Preferred Time Slot</Label>
+                        <select
+                          value={tokSlot}
+                          onChange={(e) => setTokSlot(e.target.value)}
+                          className="h-9 w-full rounded-md border bg-background px-2 text-xs"
+                        >
+                          <option value="10:30 AM - 11:00 AM">10:30 AM - 11:00 AM</option>
+                          <option value="11:00 AM - 11:30 AM">11:00 AM - 11:30 AM</option>
+                          <option value="02:30 PM - 03:00 PM">02:30 PM - 03:00 PM</option>
+                          <option value="03:30 PM - 04:00 PM">03:30 PM - 04:00 PM</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div>
+                      <Label className="text-xs">Reason for Counter Visit *</Label>
+                      <Input
+                        required
+                        value={tokPurpose}
+                        onChange={(e) => setTokPurpose(e.target.value)}
+                      />
+                    </div>
+                    <Button
+                      type="submit"
+                      disabled={opsBusy}
+                      className="bg-indigo-600 font-bold text-white hover:bg-indigo-700"
+                    >
+                      Book Live Window Token
+                    </Button>
+                  </form>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader className="border-b pb-3">
+                  <CardTitle className="text-base">
+                    My Active Counter Queue Tokens
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="divide-y pt-2 text-xs">
+                  {myQueueTokens.length === 0 ? (
+                    <div className="py-8 text-center text-muted-foreground">
+                      No counter tokens booked yet.
+                    </div>
+                  ) : (
+                    myQueueTokens.map((t) => (
+                      <div
+                        key={t.id}
+                        className="flex items-center justify-between gap-2 py-3"
+                      >
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="rounded bg-slate-900 px-2 py-0.5 font-mono font-extrabold text-white dark:bg-slate-100 dark:text-slate-900">
+                              {t.tokenNo}
+                            </span>
+                            <span className="font-bold">{t.unitName}</span>
+                          </div>
+                          <div className="mt-1 text-muted-foreground">
+                            {t.purpose} · {t.deskCounter} ({t.slotWindow})
+                          </div>
+                        </div>
+                        <Badge
+                          className={
+                            t.status === "SERVING"
+                              ? "bg-amber-500 text-slate-950"
+                              : t.status === "COMPLETED"
+                              ? "bg-emerald-600 text-white"
+                              : "bg-indigo-600 text-white"
+                          }
+                        >
+                          {t.status === "SERVING" ? "🔔 GO TO WINDOW!" : t.status}
+                        </Badge>
+                      </div>
+                    ))
+                  )}
+                </CardContent>
+              </Card>
+            </div>
+          )}
+
+          {/* STUDENT SERVICE TAB 7: UGC E-SAMADHAAN & ANONYMOUS WHISTLEBLOWER */}
           {serviceTab === "UGC" && (
             <Card>
               <CardHeader className="border-b pb-3">

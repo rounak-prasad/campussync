@@ -9,6 +9,12 @@ import {
   upsertRoomBlueprintRecord,
   deleteRoomBlueprintRecord,
 } from "@/lib/institution-registry";
+import {
+  auditCampusTimetableAndWorkload,
+  selectOptimalDisplacedRoom,
+  solveCohortTimetablesCSP,
+} from "@/lib/algorithms/scheduling-csp";
+import { buildStaggeredAntiMalpracticeSeatMap } from "@/lib/algorithms/faculty-rostering";
 
 export const dynamic = "force-dynamic";
 
@@ -56,95 +62,7 @@ function buildCustomBenchSeatMap(opts: {
   rollStartB?: string | null;
   countB?: number;
 }): SeatCell[] {
-  const seats: SeatCell[] = [];
-  const totalBenches = Math.max(1, opts.benchColumns * opts.benchesPerColumn);
-  const seatsPerBench = Math.min(8, Math.max(1, opts.seatsPerBench));
-
-  const prefixA = opts.rollStartA.slice(0, -3) || "2601020";
-  const startNumA = parseInt(opts.rollStartA.slice(-3) || "1", 10) || 1;
-
-  const hasB = Boolean(opts.courseB && (opts.countB ?? 0) > 0);
-  const prefixB = (opts.rollStartB || "2401040001").slice(0, -3) || "2401040";
-  const startNumB =
-    parseInt((opts.rollStartB || "2401040001").slice(-3) || "1", 10) || 1;
-
-  let assignedA = 0;
-  let assignedB = 0;
-
-  for (let bench = 1; bench <= totalBenches; bench++) {
-    const colIdx = ((bench - 1) % opts.benchColumns) + 1;
-    const rowIdx = Math.floor((bench - 1) / opts.benchColumns) + 1;
-
-    for (let sIdx = 0; sIdx < seatsPerBench; sIdx++) {
-      const pos = SEAT_LETTERS[sIdx] || `S${sIdx + 1}`;
-      const seatCode = `B${bench}-${pos}`;
-      const isSlotA = seatsPerBench === 1 ? true : sIdx % 2 === 0;
-
-      if (isSlotA) {
-        if (assignedA < opts.countA) {
-          assignedA++;
-          const rollNo = `${prefixA}${String(startNumA + assignedA - 1).padStart(3, "0")}`;
-          seats.push({
-            benchNo: bench,
-            columnIndex: colIdx,
-            rowIndex: rowIdx,
-            seatPos: pos,
-            seatCode,
-            status: "CNF",
-            cohortLabel: opts.courseA,
-            subjectCode: opts.subjectA,
-            rollNo,
-            pnr: `SEAT/${opts.roomNo}/${seatCode}`,
-          });
-        } else {
-          seats.push({
-            benchNo: bench,
-            columnIndex: colIdx,
-            rowIndex: rowIdx,
-            seatPos: pos,
-            seatCode,
-            status: "VACANT_BUFFER",
-            cohortLabel: null,
-            subjectCode: null,
-            rollNo: null,
-            pnr: null,
-          });
-        }
-      } else {
-        if (hasB && assignedB < (opts.countB ?? 0)) {
-          assignedB++;
-          const rollNo = `${prefixB}${String(startNumB + assignedB - 1).padStart(3, "0")}`;
-          seats.push({
-            benchNo: bench,
-            columnIndex: colIdx,
-            rowIndex: rowIdx,
-            seatPos: pos,
-            seatCode,
-            status: "CNF",
-            cohortLabel: opts.courseB || "Cohort B",
-            subjectCode: opts.subjectB || "EXAM-B",
-            rollNo,
-            pnr: `SEAT/${opts.roomNo}/${seatCode}`,
-          });
-        } else {
-          seats.push({
-            benchNo: bench,
-            columnIndex: colIdx,
-            rowIndex: rowIdx,
-            seatPos: pos,
-            seatCode,
-            status: "VACANT_BUFFER",
-            cohortLabel: null,
-            subjectCode: null,
-            rollNo: null,
-            pnr: null,
-          });
-        }
-      }
-    }
-  }
-
-  return seats;
+  return buildStaggeredAntiMalpracticeSeatMap(opts);
 }
 
 interface RawTimetableSlot {
@@ -551,12 +469,15 @@ export async function GET(req: Request) {
     .filter(Boolean)
     .sort();
 
+  const timetableAudit = auditCampusTimetableAndWorkload(allTimetableSlots);
+
   return NextResponse.json({
     blueprints,
     institutionCourses,
     institutionSubjects,
     distinctBuildings,
     matchedCourseMeta: matchedCourseMeta || null,
+    timetableAudit,
     cohorts: Array.from(cohortSummaryMap.values()).map((c) => ({
       ...c,
       groups: c.groups.sort((a, b) => a - b),
@@ -795,9 +716,14 @@ export async function POST(req: Request) {
         ? body.days
         : DEFAULT_DAYS;
 
-    const [blueprints, allSubjects] = await Promise.all([
+    const [blueprints, allSubjects, existingSlots] = await Promise.all([
       getAllRoomBlueprints(),
       getAllInstitutionSubjects(),
+      prisma.$queryRawUnsafe<RawTimetableSlot[]>(
+        `SELECT * FROM "GroupTimetableSlot" WHERE NOT ("courseCode" = $1 AND "semester" = $2)`,
+        courseCode,
+        semester
+      ),
     ]);
 
     const courseSubjects = allSubjects.filter(
@@ -815,24 +741,37 @@ export async function POST(req: Request) {
             {
               subjectCode: `${courseCode}101`,
               subjectName: `Core ${courseCode} Theory I`,
-              facultyName: `Prof. ${courseCode} Faculty 1`,
+              facultyName: `Prof. R. K. Sharma`,
             },
             {
               subjectCode: `${courseCode}102`,
               subjectName: `Core ${courseCode} Theory II`,
-              facultyName: `Prof. ${courseCode} Faculty 2`,
+              facultyName: `Dr. S. Pattnaik`,
             },
             {
               subjectCode: `${courseCode}103`,
               subjectName: `Applied ${courseCode} Systems`,
-              facultyName: `Dr. ${courseCode} Faculty 3`,
+              facultyName: `Dr. A. Mohapatra`,
             },
             {
               subjectCode: `${courseCode}191`,
               subjectName: `${courseCode} Practical Lab`,
-              facultyName: `Prof. ${courseCode} Lab Coord`,
+              facultyName: `Prof. P. Nayak`,
             },
           ];
+
+    // Run MRV + Soft-Constraint CSP Solver (0 Simultaneous Faculty/Room Clashes + UGC Workload Caps!)
+    const cspSolved = solveCohortTimetablesCSP({
+      courseCode,
+      semester,
+      groupCount,
+      days: customDays,
+      periods: customPeriods,
+      subjectPool: pool,
+      blueprints,
+      existingExternalSlots: existingSlots,
+      defaultGroupSize: 60,
+    });
 
     await prisma.$executeRawUnsafe(
       `DELETE FROM "GroupTimetableSlot" WHERE "courseCode" = $1 AND "semester" = $2`,
@@ -840,13 +779,12 @@ export async function POST(req: Request) {
       semester
     );
 
-    let generatedSlots = 0;
     for (let g = 1; g <= groupCount; g++) {
-      const matchedBp =
-        blueprints.find((b) => b.roomNo === `NB-${100 + g}`) ||
-        blueprints[(g - 1) % Math.max(1, blueprints.length)];
-      const homeRoom = matchedBp?.roomNo || `NB-${100 + g}`;
-
+      const home = cspSolved.groupHomeRooms.get(g) || {
+        roomNo: `NB-${100 + g}`,
+        building: "New Academic Block",
+        capacity: 60,
+      };
       await prisma.$executeRawUnsafe(
         `INSERT INTO "GroupTimetableConfig" ("id", "courseCode", "courseName", "semester", "groupNo", "homeRoomNo", "daysJson", "periodsJson", "status", "updatedBy", "updatedAt")
          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, 'CONFIRMED', $9, CURRENT_TIMESTAMP)
@@ -863,38 +801,35 @@ export async function POST(req: Request) {
         courseName,
         semester,
         g,
-        homeRoom,
+        home.roomNo,
         JSON.stringify(customDays),
         JSON.stringify(customPeriods),
         actorName
       );
+    }
 
-      for (let dIdx = 0; dIdx < customDays.length; dIdx++) {
-        const day = customDays[dIdx];
-        for (let sIdx = 0; sIdx < customPeriods.length; sIdx++) {
-          const slot = customPeriods[sIdx];
-          const subj = pool[(g + dIdx * 2 + sIdx) % pool.length];
-          await prisma.$executeRawUnsafe(
-            `INSERT INTO "GroupTimetableSlot" ("id", "courseCode", "courseName", "semester", "groupNo", "studentCount", "dayOfWeek", "timeSlot", "subjectCode", "subjectName", "facultyName", "homeRoomNo", "building", "status", "confirmedBy", "confirmedAt")
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'CONFIRMED', $14, CURRENT_TIMESTAMP)`,
-            `slot-${courseCode.toLowerCase()}-${semester}-${g}-${dIdx}-${sIdx}-${Date.now().toString(36)}`,
-            courseCode,
-            courseName,
-            semester,
-            g,
-            matchedBp?.totalCapacity || 60,
-            day,
-            slot,
-            subj.subjectCode,
-            subj.subjectName,
-            subj.facultyName,
-            homeRoom,
-            matchedBp?.building || "New Academic Block",
-            actorName
-          );
-          generatedSlots++;
-        }
-      }
+    let generatedSlots = 0;
+    for (let idx = 0; idx < cspSolved.assignments.length; idx++) {
+      const a = cspSolved.assignments[idx];
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "GroupTimetableSlot" ("id", "courseCode", "courseName", "semester", "groupNo", "studentCount", "dayOfWeek", "timeSlot", "subjectCode", "subjectName", "facultyName", "homeRoomNo", "building", "status", "confirmedBy", "confirmedAt")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'CONFIRMED', $14, CURRENT_TIMESTAMP)`,
+        `slot-${courseCode.toLowerCase()}-${semester}-${a.groupNo}-${idx}-${Date.now().toString(36)}`,
+        courseCode,
+        courseName,
+        semester,
+        a.groupNo,
+        a.studentCount,
+        a.dayOfWeek,
+        a.timeSlot,
+        a.subjectCode,
+        a.subjectName,
+        a.facultyName,
+        a.homeRoomNo,
+        a.building,
+        actorName
+      );
+      generatedSlots++;
     }
 
     return NextResponse.json({
@@ -902,6 +837,7 @@ export async function POST(req: Request) {
       groupCount,
       courseCode,
       semester,
+      hardClashesResolved: cspSolved.hardClashesResolved,
       status: "CONFIRMED",
     });
   }
@@ -987,12 +923,17 @@ export async function POST(req: Request) {
         if (e.shiftedToRoomNo) busyRooms.add(e.shiftedToRoomNo);
       }
 
-      const vacantCandidate = blueprints.find(
-        (c) => !busyRooms.has(c.roomNo)
-      );
+      const bestFit = selectOptimalDisplacedRoom({
+        displacedRoomNo: roomNo,
+        displacedBuilding: roomBp?.building || regularSlot.building || "New Academic Block",
+        studentCount: Number(regularSlot.studentCount || 60),
+        isLabSubject: regularSlot.subjectName.toLowerCase().includes("lab"),
+        blueprints,
+        busyRooms,
+      });
       shiftedToRoomNo = body.preferredVacantRoom
         ? String(body.preferredVacantRoom)
-        : vacantCandidate?.roomNo || "BS-004";
+        : bestFit?.roomNo || "BS-004";
     }
 
     const seatMap = buildCustomBenchSeatMap({

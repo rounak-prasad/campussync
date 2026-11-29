@@ -412,6 +412,20 @@ export function DepartmentFormGenerator() {
   const [includeCsvWithPdf, setIncludeCsvWithPdf] = React.useState(true);
 
   React.useEffect(() => {
+    try {
+      const savedSitting = window.localStorage.getItem("campussync:draft:sittingRows");
+      if (savedSitting) {
+        const parsed = JSON.parse(savedSitting);
+        if (Array.isArray(parsed) && parsed.length > 0) setSittingRows(parsed);
+      }
+      const savedSched = window.localStorage.getItem("campussync:draft:scheduleRows");
+      if (savedSched) {
+        const parsed = JSON.parse(savedSched);
+        if (Array.isArray(parsed) && parsed.length > 0) setScheduleRows(parsed);
+      }
+    } catch {
+      /* ignore corrupt local draft */
+    }
     fetch("/api/forms/autofill")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
@@ -422,6 +436,22 @@ export function DepartmentFormGenerator() {
       })
       .catch(() => {});
   }, []);
+
+  React.useEffect(() => {
+    try {
+      window.localStorage.setItem("campussync:draft:sittingRows", JSON.stringify(sittingRows));
+    } catch {
+      /* quota */
+    }
+  }, [sittingRows]);
+
+  React.useEffect(() => {
+    try {
+      window.localStorage.setItem("campussync:draft:scheduleRows", JSON.stringify(scheduleRows));
+    } catch {
+      /* quota */
+    }
+  }, [scheduleRows]);
 
   // ---------------------------------------------------------------------------
   // Sitting Arrangement Helpers

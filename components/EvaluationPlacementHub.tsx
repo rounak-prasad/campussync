@@ -59,6 +59,12 @@ interface ObeSummaryItem {
   co2Avg: number;
   co3Avg: number;
   poLevelAvg: number;
+  passRatePct?: number;
+  stdDevMarks?: number;
+  borderlineFailCount?: number;
+  moderationAlert?: string;
+  moderationRecommendation?: string;
+  nbaThresholdPct?: number;
 }
 
 interface SemesterTranscript {
@@ -213,6 +219,27 @@ export function EvaluationPlacementHub() {
       const data = await res.json();
       if (res.ok) {
         showToast(data.message || "Synced barcode scripts from bundle challan.");
+        await fetchAll();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunOrdinanceModeration = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch("/api/operations/evaluation-placement", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "RUN_ORDINANCE_MODERATION",
+          maxGraceBudget: 5,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        showToast(data.message || "Completed Ordinance §12.4 Moderation Pass.");
         await fetchAll();
       }
     } finally {
@@ -481,6 +508,27 @@ export function EvaluationPlacementHub() {
       {/* TAB 1: ANONYMOUS BARCODE SCRIPT EVALUATION */}
       {activeTab === "BARCODE_EVAL" && (
         <div className="space-y-6">
+          <Card className="border-indigo-300 bg-indigo-50/40 dark:border-indigo-900 dark:bg-indigo-950/20">
+            <CardContent className="flex flex-wrap items-center justify-between gap-4 p-4">
+              <div className="space-y-0.5">
+                <div className="text-sm font-bold text-indigo-950 dark:text-indigo-200">
+                  ⚖️ CoE Moderation Board &amp; Examination Ordinance §12.4 Grace-Marks Optimizer
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Scans all evaluated scripts for borderline fails (35–39 → 40 Pass) and 1–2 mark division boundaries (58/59→60, 78/79→80) within a 5-mark semester grace budget, updating cumulative credit-weighted CGPA automatically.
+                </p>
+              </div>
+              <Button
+                onClick={handleRunOrdinanceModeration}
+                disabled={busy}
+                className="bg-indigo-600 font-bold text-white hover:bg-indigo-700"
+              >
+                <Sparkles className="mr-1.5 h-4 w-4" />
+                Run Ordinance §12.4 Grace &amp; Moderation Pass
+              </Button>
+            </CardContent>
+          </Card>
+
           <Card>
             <CardHeader className="pb-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -724,9 +772,19 @@ export function EvaluationPlacementHub() {
                         {item.subjectCode} — {item.subjectName}
                       </h3>
                       <p className="text-xs text-muted-foreground">
-                        {item.scriptsEvaluated} Evaluated Scripts · Class Average:{" "}
+                        {item.scriptsEvaluated} Evaluated Scripts · Mean:{" "}
                         {item.avgTotalMarks}/100
+                        {typeof item.stdDevMarks === "number"
+                          ? ` (σ ${item.stdDevMarks})`
+                          : ""}{" "}
+                        · Pass Rate: {item.passRatePct ?? 100}% · NBA ≥60% Cohort:{" "}
+                        {item.nbaThresholdPct ?? 100}%
                       </p>
+                      {item.moderationRecommendation && (
+                        <p className="mt-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+                          Moderation Board: {item.moderationRecommendation}
+                        </p>
+                      )}
                     </div>
                     <Badge className="bg-indigo-600 text-white">
                       PO Attainment: {item.poLevelAvg} / 3.0

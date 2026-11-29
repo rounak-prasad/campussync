@@ -1,14 +1,21 @@
 import type { Metadata, Viewport } from "next";
+import { Inter } from "next/font/google";
 import "./globals.css";
 
 import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@/components/ui/toaster";
 import { PwaRegister } from "@/components/pwa-register";
 
+const inter = Inter({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+  display: "swap",
+});
+
 export const metadata: Metadata = {
-  title: "CampusSync — Campus Coordination Portal",
+  title: "CampusSync — University Coordination & Daily Employee Workspace",
   description:
-    "Broadcast notices, track unit readiness, and keep every campus unit coordinated.",
+    "Seamless inter-department coordination, daily employee task automation, and student services.",
   manifest: "/manifest.webmanifest", // Phase 7 §3 — installable PWA
   appleWebApp: { capable: true, title: "CampusSync", statusBarStyle: "default" },
 };
@@ -24,19 +31,7 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en" suppressHydrationWarning>
-      <head>
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link
-          rel="preconnect"
-          href="https://fonts.gstatic.com"
-          crossOrigin="anonymous"
-        />
-        <link
-          href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
-          rel="stylesheet"
-        />
-      </head>
-      <body>
+      <body className={inter.className}>
         <ThemeProvider
           attribute="class"
           defaultTheme="system"

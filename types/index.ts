@@ -107,14 +107,16 @@ export interface NoticeListItem {
   readyCount: number;
 }
 
-/** Bell notification item (derived; see README — schema has no Notification model). */
+/** Bell notification item (persisted in InAppNotification + live Pusher stream). */
 export interface NotificationItem {
   id: string;
-  kind: "new-notice" | "readiness-updated";
+  kind: string;
   title: string;
   message: string;
   href: string;
   createdAt: string;
+  isRead?: boolean;
+  unitCode?: string | null;
 }
 
 /** Cohort target row (spec §4) as exposed to the client. null = all. */

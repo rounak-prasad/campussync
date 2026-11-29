@@ -9,6 +9,7 @@ import { runRuleSweep, type RuleSweepResult } from "@/lib/guardian/promulgation"
 import { runSync } from "@/lib/integration/sync";
 import { ENTITY_TYPES, type EntityType } from "@/lib/integration/adapters";
 import { runSlaSweep, type SlaSweepResult } from "@/lib/requests";
+import { executeAutopilot, type AutopilotRunSummary } from "@/lib/autopilot";
 import { secretsMatch } from "@/lib/crypto-utils";
 
 export const dynamic = "force-dynamic";
@@ -36,8 +37,13 @@ async function runCron(secret: string | null, task: string | null) {
     freshness?: FreshnessSweepResult;
     rules?: RuleSweepResult;
     sla?: SlaSweepResult;
+    autopilot?: AutopilotRunSummary[];
     sync?: { sourceId: string; entityType: string; status: string; recordsIngested: number }[];
   } = { ok: true };
+
+  if (t === "autopilot" || t === "all") {
+    result.autopilot = await executeAutopilot({ triggeredBy: "Cron Scheduler" });
+  }
 
   if (t === "freshness" || t === "all") {
     result.freshness = await runFreshnessSweep();

@@ -39,6 +39,11 @@ export async function POST(req: Request) {
 
   if (channel === channels.adminNotices) {
     allowed = isOversight;
+  } else if (channel.startsWith(channels.user(""))) {
+    const targetUserId = channel.slice(channels.user("").length);
+    allowed = targetUserId === userId;
+  } else if (channel.startsWith(channels.workroom(""))) {
+    allowed = role !== "STUDENT";
   } else if (channel.startsWith(channels.unit(""))) {
     const unitId = channel.slice(channels.unit("").length);
     if (isOversight) {
